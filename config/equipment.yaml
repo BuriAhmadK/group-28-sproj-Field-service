@@ -1,0 +1,168 @@
+types:
+  generator:
+    prefix: GEN
+    name: Diesel Generator
+    count: 10
+    sensors:
+      engine_temperature:
+        unit: C
+        normal:
+        - 72
+        - 85
+        initial: 79
+        target: 79
+        response: 0.05
+        noise: 0.18
+        minimum: 0
+      oil_pressure:
+        unit: psi
+        normal:
+        - 35
+        - 50
+        initial: 42
+        target: 42
+        response: 0.2
+        noise: 0.15
+        minimum: 0
+      rpm:
+        unit: rpm
+        normal:
+        - 1490
+        - 1510
+        initial: 1500
+        target: 1500
+        response: 0.3
+        noise: 0.5
+        minimum: 0
+      load_percent:
+        unit: '%'
+        normal:
+        - 40
+        - 80
+        initial: 65
+        target: 65
+        response: 0.1
+        noise: 0.5
+        minimum: 0
+        maximum: 100
+      fuel_level_percent:
+        unit: '%'
+        normal:
+        - 60
+        - 95
+        initial: 85
+        target: 85
+        response: 0.1
+        noise: 0
+        minimum: 0
+        maximum: 100
+  pump:
+    prefix: PUMP
+    name: Centrifugal Pump
+    count: 10
+    sensors:
+      motor_temperature:
+        unit: C
+        normal:
+        - 45
+        - 70
+        initial: 58
+        target: 58
+        response: 0.06
+        noise: 0.15
+        minimum: 0
+      vibration:
+        unit: mm/s RMS
+        normal:
+        - 1.5
+        - 3.5
+        initial: 2.4
+        target: 2.4
+        response: 0.3
+        noise: 0.04
+        minimum: 0
+      flow_rate:
+        unit: L/min
+        normal:
+        - 200
+        - 300
+        initial: 250
+        target: 250
+        response: 0.1
+        noise: 1
+        minimum: 0
+      inlet_pressure:
+        unit: bar
+        normal:
+        - 0.8
+        - 1.6
+        initial: 1.2
+        target: 1.2
+        response: 0.2
+        noise: 0.01
+        minimum: 0
+      outlet_pressure:
+        unit: bar
+        normal:
+        - 3.5
+        - 5.5
+        initial: 4.5
+        target: 4.5
+        response: 0.2
+        noise: 0.02
+        minimum: 0
+  compressor:
+    prefix: COMP
+    name: Rotary Screw Compressor
+    count: 10
+    sensors:
+      discharge_temperature:
+        unit: C
+        normal:
+        - 70
+        - 90
+        initial: 82
+        target: 82
+        response: 0.06
+        noise: 0.15
+        minimum: 0
+      discharge_pressure:
+        unit: bar
+        normal:
+        - 6.5
+        - 8
+        initial: 7.2
+        target: 7.2
+        response: 0.2
+        noise: 0.02
+        minimum: 0
+      motor_current:
+        unit: A
+        normal:
+        - 18
+        - 30
+        initial: 24
+        target: 24
+        response: 0.12
+        noise: 0.1
+        minimum: 0
+      vibration:
+        unit: mm/s RMS
+        normal:
+        - 1.5
+        - 3.5
+        initial: 2.2
+        target: 2.2
+        response: 0.3
+        noise: 0.04
+        minimum: 0
+      rpm:
+        unit: rpm
+        normal:
+        - 2900
+        - 3000
+        initial: 2950
+        target: 2950
+        response: 0.25
+        noise: 1
+        minimum: 0

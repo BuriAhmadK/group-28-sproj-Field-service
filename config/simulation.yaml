@@ -1,0 +1,133 @@
+interval: 1
+seed: 42
+schedule_enabled: false
+scenarios:
+  cooling_fault:
+    kind: error_code
+    equipment_type: generator
+    code: E104
+    expected_fault: COOLING_SYSTEM_FAULT
+    expected_detection: ERROR_CODE
+  overheating:
+    kind: threshold
+    equipment_type: generator
+    sensor: engine_temperature
+    target: 117.0
+    expected_fault: ENGINE_OVERHEATING
+    expected_detection: THRESHOLD
+  low_oil_pressure:
+    kind: sustained
+    equipment_type: generator
+    sensor: oil_pressure
+    target: 13.750000000000002
+    response: 1
+    expected_fault: SUSTAINED_LOW_OIL_PRESSURE
+    expected_detection: SUSTAINED
+  temporary_low_oil_pressure:
+    kind: temporary
+    equipment_type: generator
+    sensor: oil_pressure
+    target: 13.750000000000002
+    response: 1
+    duration: 10
+    fault_expected: false
+    expected_fault: SUSTAINED_LOW_OIL_PRESSURE
+    expected_detection: SUSTAINED
+  degradation_generator:
+    kind: degradation
+    equipment_type: generator
+    sensor: engine_temperature
+    target: 117.0
+    response: 0.015
+    expected_fault: ENGINE_OVERHEATING
+    expected_detection: THRESHOLD
+  malformed_generator:
+    kind: malformed
+    equipment_type: generator
+    fault_expected: false
+  motor_fault:
+    kind: error_code
+    equipment_type: pump
+    code: P201
+    expected_fault: MOTOR_FAULT
+    expected_detection: ERROR_CODE
+  excessive_vibration:
+    kind: threshold
+    equipment_type: pump
+    sensor: vibration
+    target: 9.1
+    expected_fault: EXCESSIVE_VIBRATION
+    expected_detection: THRESHOLD
+  low_flow:
+    kind: sustained
+    equipment_type: pump
+    sensor: flow_rate
+    target: 66.0
+    response: 1
+    expected_fault: SUSTAINED_LOW_FLOW
+    expected_detection: SUSTAINED
+  temporary_low_flow:
+    kind: temporary
+    equipment_type: pump
+    sensor: flow_rate
+    target: 66.0
+    response: 1
+    duration: 10
+    fault_expected: false
+    expected_fault: SUSTAINED_LOW_FLOW
+    expected_detection: SUSTAINED
+  degradation_pump:
+    kind: degradation
+    equipment_type: pump
+    sensor: vibration
+    target: 9.1
+    response: 0.015
+    expected_fault: EXCESSIVE_VIBRATION
+    expected_detection: THRESHOLD
+  malformed_pump:
+    kind: malformed
+    equipment_type: pump
+    fault_expected: false
+  overload:
+    kind: error_code
+    equipment_type: compressor
+    code: C301
+    expected_fault: COMPRESSOR_OVERLOAD
+    expected_detection: ERROR_CODE
+  high_discharge_temperature:
+    kind: threshold
+    equipment_type: compressor
+    sensor: discharge_temperature
+    target: 130.0
+    expected_fault: HIGH_DISCHARGE_TEMPERATURE
+    expected_detection: THRESHOLD
+  low_discharge_pressure:
+    kind: sustained
+    equipment_type: compressor
+    sensor: discharge_pressure
+    target: 2.75
+    response: 1
+    expected_fault: SUSTAINED_LOW_DISCHARGE_PRESSURE
+    expected_detection: SUSTAINED
+  temporary_low_discharge_pressure:
+    kind: temporary
+    equipment_type: compressor
+    sensor: discharge_pressure
+    target: 2.75
+    response: 1
+    duration: 10
+    fault_expected: false
+    expected_fault: SUSTAINED_LOW_DISCHARGE_PRESSURE
+    expected_detection: SUSTAINED
+  degradation_compressor:
+    kind: degradation
+    equipment_type: compressor
+    sensor: discharge_temperature
+    target: 130.0
+    response: 0.015
+    expected_fault: HIGH_DISCHARGE_TEMPERATURE
+    expected_detection: THRESHOLD
+  malformed_compressor:
+    kind: malformed
+    equipment_type: compressor
+    fault_expected: false

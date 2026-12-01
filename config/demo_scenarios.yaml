@@ -1,0 +1,17 @@
+scenarios:
+- equipment: GEN-001
+  scenario: cooling_fault
+  start_delay: 10
+  duration: 25
+- equipment: PUMP-001
+  scenario: excessive_vibration
+  start_delay: 15
+  duration: 30
+- equipment: COMP-001
+  scenario: low_discharge_pressure
+  start_delay: 20
+  duration: 90
+- equipment: GEN-002
+  scenario: temporary_low_oil_pressure
+  start_delay: 25
+  duration: 10

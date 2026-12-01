@@ -1,0 +1,117 @@
+name: group28-telemetry
+x-application-env: &application-env
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  KAFKA_TELEMETRY_TOPIC: ${KAFKA_TELEMETRY_TOPIC:-equipment.telemetry}
+  SIMULATION_INTERVAL_SECONDS: ${SIMULATION_INTERVAL_SECONDS:-1}
+  SIMULATION_RANDOM_SEED: ${SIMULATION_RANDOM_SEED:-42}
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1']
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 20s
+  postgres:
+    image: postgres:16.8-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-telemetry_db}
+      POSTGRES_USER: ${POSTGRES_USER:-telemetry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_demo_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  simulator:
+    image: group28-telemetry-simulator:1.0.0
+    build:
+      context: .
+      dockerfile: simulator/Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *application-env
+      SIMULATION_SCHEDULE_ENABLED: ${SIMULATION_SCHEDULE_ENABLED:-false}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./config:/app/config:ro
+      - ./data/ground_truth:/data/ground_truth
+      - ./data/control:/data/control
+    healthcheck:
+      test: [CMD, python, -c, "import json,time; from pathlib import Path; p=Path('/data/control/status.json'); assert time.time()-p.stat().st_mtime<30; json.loads(p.read_text())"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+  spark:
+    image: group28-telemetry-spark:1.0.0
+    build:
+      context: .
+      dockerfile: stream_processor/Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *application-env
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-telemetry_db}
+      POSTGRES_USER: ${POSTGRES_USER:-telemetry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_demo_password}
+      SPARK_MASTER: ${SPARK_MASTER:-local[4]}
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-2g}
+      SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-3}
+      DETECTION_TRIGGER_SECONDS: ${DETECTION_TRIGGER_SECONDS:-5}
+      ARCHIVE_TRIGGER_SECONDS: ${ARCHIVE_TRIGGER_SECONDS:-30}
+      PARQUET_ARCHIVE_PATH: ${PARQUET_ARCHIVE_PATH:-/data/telemetry}
+      ARCHIVE_CHECKPOINT_PATH: ${ARCHIVE_CHECKPOINT_PATH:-/checkpoints/archive}
+      DETECTION_CHECKPOINT_PATH: ${DETECTION_CHECKPOINT_PATH:-/checkpoints/detection}
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-10000}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      simulator:
+        condition: service_healthy
+    volumes:
+      - ./config:/app/config:ro
+      - ./data/telemetry:/data/telemetry
+      - ./data/checkpoints:/checkpoints
+    ports:
+      - '127.0.0.1:4040:4040'
+    healthcheck:
+      test: [CMD, python, -c, "import json,time; from pathlib import Path; s=json.loads(Path('/tmp/spark-status.json').read_text()); assert time.time()-s['updated_at']<30 and len(s['queries'])==2"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+volumes:
+  kafka_data:
+  postgres_data:
