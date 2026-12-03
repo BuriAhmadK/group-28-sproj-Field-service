@@ -42,3 +42,15 @@ After the live scenarios, PostgreSQL contained thirty equipment records and five
 All nine rules ran through ordinary Python unit tests; the real distributed pipeline exercised one rule from each detection method. The scheduled demo configuration was parsed/validated at application startup; its optional timed sequence was not enabled during the manual-control integration run. The helper demo and destructive reset scripts were reviewed but were not executed as a combined demonstration or destructive reset. No large-scale load test, broker-retention expiry test, abrupt producer-crash durability guarantee, cloud deployment or production high-availability test is claimed.
 
 Kafka's single-broker limits, producer loss/retry behavior, shared-process query failure boundary, checkpoint migration/reset requirements, lightweight control-queue crash window and security scope are documented in README.md. There were no technical blockers remaining for local pipeline verification.
+
+## Repository layout correction — 3 December 2026
+
+Moved the self-contained demo under `telemetry-demo/` within the existing SProj Git repository and retained the same GitHub remote. Added an overall project README at the repository root. Run Compose and demo commands from `telemetry-demo/`.
+
+Stopped and removed the demo containers without deleting volumes before moving its bind-mounted data. Rebuilt and restarted from the new location using `docker compose up --build -d --wait`; all four services became healthy. The Compose project name and named-volume identities are unchanged.
+
+Rechecked 37 unit tests (37 passed in 4.55 seconds), the historical sustained-start/ground-truth assertion (1 passed in 0.14 seconds), and actual PostgreSQL replay/uniqueness/rollback behavior (1 passed in 0.06 seconds). The complete fault-injection suite was not rerun for this directory-only change because its fresh-demo assumptions do not match the retained historical incidents.
+
+Confirmed the same Kafka topic UUID and three partitions, 30 equipment records and five historical incidents. Both Spark query checkpoint identities remained unchanged; logs showed resumed detection batch 8169 and continuing archival progress. The archive had 12,790 Parquet files before relocation, retained an unchanged sampled file checksum, and grew to 12,808 files after restart. Local runtime data is still ignored by Git.
+
+Added a sourced explanation of Kafka administrative requests, producer publication, topic ownership, persistence and alternative provisioning conventions to the demo README. Application logic and topic provisioning ownership were unchanged.
