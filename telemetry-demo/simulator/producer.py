@@ -2,7 +2,8 @@ import asyncio
 import logging
 import os
 from confluent_kafka import Producer
-from confluent_kafka.admin import AdminClient, NewTopic
+from confluent_kafka.admin import AdminClient
+from infrastructure.provision_topics import BOOTSTRAP, settings, validate_topic
 
 log = logging.getLogger(__name__)
 
@@ -10,9 +11,9 @@ log = logging.getLogger(__name__)
 class Publisher:
     def __init__(self):
         self.topic = os.getenv('KAFKA_TELEMETRY_TOPIC', 'equipment.telemetry')
-        self.bootstrap = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092')
+        self.bootstrap = os.getenv('KAFKA_BOOTSTRAP_SERVERS', BOOTSTRAP)
         self.producer = Producer({'bootstrap.servers': self.bootstrap, 'enable.idempotence': True,
-                                  'acks': 'all', 'queue.buffering.max.messages': 1000,
+                                  'acks': 'all', 'partitioner': 'consistent_random', 'queue.buffering.max.messages': 1000,
                                   'message.timeout.ms': 30000})
         self.count = 0
 
@@ -20,18 +21,8 @@ class Publisher:
         for attempt in range(12):
             try:
                 admin = AdminClient({'bootstrap.servers': self.bootstrap})
-                futures = admin.create_topics([NewTopic(self.topic, num_partitions=3, replication_factor=1,
-                    config={'retention.ms': '604800000', 'cleanup.policy': 'delete', 'min.insync.replicas': '1'})])
-                for future in futures.values():
-                    try:
-                        await asyncio.to_thread(future.result, 15)
-                    except Exception as exc:
-                        if 'TOPIC_ALREADY_EXISTS' not in str(exc):
-                            raise
-                metadata = await asyncio.to_thread(admin.list_topics, self.topic, timeout=10)
-                if len(metadata.topics[self.topic].partitions) != 3:
-                    raise ValueError('topic must have exactly three partitions')
-                log.info('Kafka ready; topic=%s partitions=3', self.topic)
+                await asyncio.to_thread(validate_topic, admin, self.topic, settings())
+                log.info('Kafka ready; provisioned topic=%s', self.topic)
                 return
             except Exception:
                 log.exception('Kafka startup attempt %s failed', attempt + 1)

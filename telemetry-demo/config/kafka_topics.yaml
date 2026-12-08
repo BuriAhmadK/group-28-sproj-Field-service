@@ -1,0 +1,6 @@
+# RF=2 means one leader copy plus one follower copy on another broker.
+partitions: 3
+replication_factor: 2
+min_insync_replicas: 2
+retention_ms: 604800000
+cleanup_policy: delete

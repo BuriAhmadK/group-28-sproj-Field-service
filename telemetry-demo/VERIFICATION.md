@@ -1,5 +1,39 @@
 # Implementation and verification
 
+## Current branch: multi-node Kafka — 8 December 2026
+
+Implemented on `feature/kafka-multi-node-cluster`, based on the existing SProj repository. The deployment now contains three dedicated Kafka brokers (node IDs 1–3), three dedicated KRaft controllers (101–103), simulator, Spark and PostgreSQL. A finite `kafka-init` service provisions the application topic before the clients start. All Kafka services use the existing pinned native ARM64 `apache/kafka:3.9.1` image. Custom application images are tagged `1.1.0`.
+
+The topic configuration is versioned in `config/kafka_topics.yaml`: three partitions, replication factor 2 (one leader copy plus one follower copy), minimum ISR 2, delete cleanup and seven-day retention. Broker-internal offset and transaction topic replication factors are also configured to 2. Controllers maintain their separate three-voter metadata quorum. The producer keeps idempotence/acks=all and now explicitly names the existing `consistent_random` partitioner. Simulator startup validates the provisioned topic rather than creating it. Spark's native Kafka source bootstraps through all three brokers; fault detection, archive and database sink logic are unchanged.
+
+At the user's request, the previous demo's containers, volumes, archive, checkpoints, controls and ground truth were removed before initializing the new topology. Old application image tags (`1.0.0` and implicit `latest`) were also removed after the replacement passed verification. No unrelated Docker resources were pruned.
+
+### Executed verification
+
+| Check | Result |
+|---|---|
+| Compose validation, custom image build and complete startup | Passed; nine running services healthy and kafka-init exited 0 |
+| Host unit tests | 42 passed in 5.01 seconds |
+| Unit tests inside final Spark image | 42 passed in 4.86 seconds |
+| Existing live deployment tests | All 3 passed: complete fault demo/persistent recreation, PostgreSQL interruption/replay, retained sustained start |
+| Dedicated live Kafka cluster tests | All 3 passed in 26.53 seconds after correcting a leader-placement assertion |
+| Actual PostgreSQL sink replay/uniqueness/rollback test | 1 passed in 0.05 seconds |
+| Repeated provisioning against existing topic | Passed without topic recreation or configuration changes |
+| `scripts/verify.sh` | Passed; inspected brokers, replicas/ISR, controller quorum, equipment and faults |
+
+The existing three deployment tests exercise the complete real pipeline and all three fault-detection methods, temporary abnormality avoidance, malformed archival, deduplication, recovery, recurrence, Spark checkpoint recovery, all-container recreation with persistent state, and PostgreSQL failure recovery. All seven distinct integration tests passed against real services; no Kafka, Spark or PostgreSQL service was mocked.
+
+Cluster tests verified three registered brokers, balanced preferred replica placement across all three brokers, exactly two distinct replicas per telemetry partition and synchronized ISR=2. They stopped the active controller, observed election of a different controller, and confirmed acknowledged publication with the remaining quorum. They also stopped a telemetry partition's leader, observed promotion of its follower, read a previously acknowledged record through a real Kafka consumer from the promoted leader, and confirmed that min ISR=2 prevented acknowledged writes while that partition had only one synchronized replica. An unaffected partition remained writable. Restarting the broker restored ISR=2 and acknowledged publication.
+
+An initial assertion incorrectly required active leaders to remain evenly distributed immediately after container recreation. Kafka can retain promoted leaders until its preferred-leader rebalance runs. The assertion now checks balanced preferred replica placement and valid active leaders; all three cluster tests were rerun successfully. The complete fault demo and database-outage tests had already passed and were not repeated for this test-only correction.
+
+Final inspection showed brokers 1/2/3, controller voters 101/102/103, active controller 102 and metadata follower lag zero. All telemetry partitions had two synchronized replicas. Runtime memory was approximately 3 GB across the nine services at one observed steady-state snapshot; peak usage varies. Spark and PostgreSQL remain single instances and all services run on one Mac. RF=2/min ISR=2 deliberately pauses writes to affected partitions during replica loss; this branch does not claim uninterrupted write availability or resilience to host failure.
+
+## Historical verification of the previous topology
+
+The following entries describe the earlier single-node implementation and repository relocation, before this branch replaced that topology.
+
+
 Verified on 1 December 2026 on macOS/Apple Silicon using Docker Desktop 4.65.0, Docker Engine 29.2.1 and native linux/arm64 containers. No emulation was configured. Host unit/integration orchestration used Python 3.11.14; application containers used pinned Python 3.11.11. Spark reported Java 17.0.21.1 and aarch64.
 
 ## Delivered implementation

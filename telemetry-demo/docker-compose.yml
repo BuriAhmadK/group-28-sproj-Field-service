@@ -1,38 +1,134 @@
 name: group28-telemetry
+
 x-application-env: &application-env
-  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-broker-1:9092,broker-2:9092,broker-3:9092}
   KAFKA_TELEMETRY_TOPIC: ${KAFKA_TELEMETRY_TOPIC:-equipment.telemetry}
   SIMULATION_INTERVAL_SECONDS: ${SIMULATION_INTERVAL_SECONDS:-1}
   SIMULATION_RANDOM_SEED: ${SIMULATION_RANDOM_SEED:-42}
+
+x-kafka: &kafka
+  image: apache/kafka:3.9.1
+  restart: unless-stopped
+  environment: &kafka-env
+    # All six nodes share one cluster identity; node IDs are globally unique.
+    CLUSTER_ID: R3JvdXAyOEtSYWZ0Q2x1cw
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 101@controller-1:9093,102@controller-2:9093,103@controller-3:9093
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+    KAFKA_LOG_DIRS: /var/lib/kafka/data
+    KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+
+x-controller: &controller
+  <<: *kafka
+  healthcheck:
+    test: [CMD-SHELL, '/opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-controller localhost:9093 describe --status >/dev/null 2>&1']
+    interval: 30s
+    timeout: 15s
+    retries: 12
+    start_period: 30s
+
+x-broker: &broker
+  <<: *kafka
+  environment: &broker-env
+    <<: *kafka-env
+    KAFKA_PROCESS_ROLES: broker
+    KAFKA_LISTENERS: BROKER://:9092
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 2
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+    KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: 3
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_HEAP_OPTS: -Xms128m -Xmx384m
+    KAFKA_NUM_NETWORK_THREADS: 2
+    KAFKA_NUM_IO_THREADS: 2
+  depends_on:
+    controller-1: {condition: service_healthy}
+    controller-2: {condition: service_healthy}
+    controller-3: {condition: service_healthy}
+  healthcheck:
+    test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1']
+    interval: 30s
+    timeout: 15s
+    retries: 12
+    start_period: 30s
+
 services:
-  kafka:
-    image: apache/kafka:3.9.1
-    restart: unless-stopped
+  controller-1:
+    <<: *controller
     environment:
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-      KAFKA_LOG_DIRS: /var/lib/kafka/data
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      <<: *kafka-env
+      KAFKA_NODE_ID: 101
+      KAFKA_PROCESS_ROLES: controller
+      KAFKA_LISTENERS: CONTROLLER://:9093
     volumes:
-      - kafka_data:/var/lib/kafka/data
-    healthcheck:
-      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1']
-      interval: 10s
-      timeout: 10s
-      retries: 18
-      start_period: 20s
+      - controller_1_data:/var/lib/kafka/data
+  controller-2:
+    <<: *controller
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 102
+      KAFKA_PROCESS_ROLES: controller
+      KAFKA_LISTENERS: CONTROLLER://:9093
+    volumes:
+      - controller_2_data:/var/lib/kafka/data
+  controller-3:
+    <<: *controller
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 103
+      KAFKA_PROCESS_ROLES: controller
+      KAFKA_LISTENERS: CONTROLLER://:9093
+    volumes:
+      - controller_3_data:/var/lib/kafka/data
+  broker-1:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: BROKER://broker-1:9092
+    volumes:
+      - broker_1_data:/var/lib/kafka/data
+  broker-2:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: BROKER://broker-2:9092
+    volumes:
+      - broker_2_data:/var/lib/kafka/data
+  broker-3:
+    <<: *broker
+    environment:
+      <<: *broker-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: BROKER://broker-3:9092
+    volumes:
+      - broker_3_data:/var/lib/kafka/data
+  kafka-init:
+    image: group28-telemetry-simulator:1.1.0
+    restart: 'no'
+    init: true
+    command:
+    - python
+    - -m
+    - infrastructure.provision_topics
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-broker-1:9092,broker-2:9092,broker-3:9092}
+      KAFKA_TELEMETRY_TOPIC: ${KAFKA_TELEMETRY_TOPIC:-equipment.telemetry}
+    depends_on:
+      broker-1:
+        condition: service_healthy
+      broker-2:
+        condition: service_healthy
+      broker-3:
+        condition: service_healthy
+    volumes:
+    - ./config:/app/config:ro
   postgres:
     image: postgres:16.8-bookworm
     restart: unless-stopped
@@ -41,15 +137,17 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-telemetry}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_demo_password}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./database/init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    - postgres_data:/var/lib/postgresql/data
+    - ./database/init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      test:
+      - CMD-SHELL
+      - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
       interval: 5s
       timeout: 5s
       retries: 12
   simulator:
-    image: group28-telemetry-simulator:1.0.0
+    image: group28-telemetry-simulator:1.1.0
     build:
       context: .
       dockerfile: simulator/Dockerfile
@@ -59,19 +157,24 @@ services:
       <<: *application-env
       SIMULATION_SCHEDULE_ENABLED: ${SIMULATION_SCHEDULE_ENABLED:-false}
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     volumes:
-      - ./config:/app/config:ro
-      - ./data/ground_truth:/data/ground_truth
-      - ./data/control:/data/control
+    - ./config:/app/config:ro
+    - ./data/ground_truth:/data/ground_truth
+    - ./data/control:/data/control
     healthcheck:
-      test: [CMD, python, -c, "import json,time; from pathlib import Path; p=Path('/data/control/status.json'); assert time.time()-p.stat().st_mtime<30; json.loads(p.read_text())"]
+      test:
+      - CMD
+      - python
+      - -c
+      - import json,time; from pathlib import Path; p=Path('/data/control/status.json');
+        assert time.time()-p.stat().st_mtime<30; json.loads(p.read_text())
       interval: 10s
       timeout: 5s
       retries: 6
   spark:
-    image: group28-telemetry-spark:1.0.0
+    image: group28-telemetry-spark:1.1.0
     build:
       context: .
       dockerfile: stream_processor/Dockerfile
@@ -94,24 +197,34 @@ services:
       DETECTION_CHECKPOINT_PATH: ${DETECTION_CHECKPOINT_PATH:-/checkpoints/detection}
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-10000}
     depends_on:
-      kafka:
-        condition: service_healthy
       postgres:
         condition: service_healthy
       simulator:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     volumes:
-      - ./config:/app/config:ro
-      - ./data/telemetry:/data/telemetry
-      - ./data/checkpoints:/checkpoints
+    - ./config:/app/config:ro
+    - ./data/telemetry:/data/telemetry
+    - ./data/checkpoints:/checkpoints
     ports:
-      - '127.0.0.1:4040:4040'
+    - 127.0.0.1:4040:4040
     healthcheck:
-      test: [CMD, python, -c, "import json,time; from pathlib import Path; s=json.loads(Path('/tmp/spark-status.json').read_text()); assert time.time()-s['updated_at']<30 and len(s['queries'])==2"]
+      test:
+      - CMD
+      - python
+      - -c
+      - import json,time; from pathlib import Path; s=json.loads(Path('/tmp/spark-status.json').read_text());
+        assert time.time()-s['updated_at']<30 and len(s['queries'])==2
       interval: 15s
       timeout: 5s
       retries: 12
       start_period: 45s
 volumes:
-  kafka_data:
-  postgres_data:
+  controller_1_data: null
+  controller_2_data: null
+  controller_3_data: null
+  broker_1_data: null
+  broker_2_data: null
+  broker_3_data: null
+  postgres_data: null

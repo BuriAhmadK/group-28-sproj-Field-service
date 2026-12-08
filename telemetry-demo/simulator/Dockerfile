@@ -3,6 +3,7 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
+COPY infrastructure infrastructure
 COPY common common
 COPY simulator simulator
 COPY config config

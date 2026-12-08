@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir -r spark-requirements.txt
 COPY scripts/ivy-settings.xml scripts/resolve_connector.py /tmp/
 RUN spark-submit --conf spark.jars.ivySettings=/tmp/ivy-settings.xml --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /tmp/resolve_connector.py && \
     cp /root/.ivy2/jars/*.jar "$SPARK_HOME/jars/" && rm -rf /root/.ivy2
+COPY infrastructure infrastructure
 COPY common common
 COPY simulator simulator
 COPY stream_processor stream_processor
