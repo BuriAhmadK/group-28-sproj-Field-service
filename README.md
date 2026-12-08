@@ -11,9 +11,10 @@ Sproj_Repo/
 └── telemetry-demo/            # Standalone initial engineering demo
     ├── README.md              # Demo setup, architecture and operation
     ├── VERIFICATION.md        # Executed verification results
-    ├── docker-compose.yml     # Four-service local deployment
+    ├── docker-compose.yml     # Multi-node Kafka and telemetry deployment
     ├── common/                # Shared configuration and telemetry contract
     ├── config/                # Fleet, scenarios and detection rules
+    ├── infrastructure/        # One-shot Kafka provisioning and inspection
     ├── database/              # PostgreSQL schema
     ├── simulator/             # Stateful equipment simulator / Kafka producer
     ├── stream_processor/      # Spark consumer, archive, detection and sink

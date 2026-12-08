@@ -4,9 +4,11 @@ A local industrial telemetry pipeline for the initial SProj engineering delivera
 
 ```mermaid
 flowchart TD
-  S[Python asyncio simulator: 10 generators, 10 pumps, 10 compressors] -->|equipment_id key / JSON value| K[Kafka: equipment.telemetry / 3 partitions]
+  S[Python asyncio simulator: 10 generators, 10 pumps, 10 compressors] -->|equipment_id key / JSON value| K[Kafka: 3 brokers / 3 partitions / 2 copies each]
   C[Local CLI / atomic file queue] --> S
   S --> G[Separate JSONL ground truth]
+  Q[3 dedicated KRaft controllers] -. metadata coordination .-> K
+  I[One-shot topic provisioning] --> K
   K --> A[Spark query: telemetry_archive]
   K --> D[Spark query: fault_detection]
   A --> P[Append-only raw Parquet]
@@ -16,7 +18,7 @@ flowchart TD
 
 ## Prerequisites and startup
 
-Docker Desktop with Compose v2, internet access for the first build, and roughly 6–8 GB available Docker memory. The target is an Apple Silicon Mac with 16 GB RAM. No host Python or Java is required to run the demo. From the repository root, first run `cd telemetry-demo`. Run the following commands from that demo directory:
+Docker Desktop with Compose v2, internet access for the first build, and roughly 8 GB available Docker memory. The target is an Apple Silicon Mac with 16 GB RAM. No host Python or Java is required to run the demo. From the repository root, first run `cd telemetry-demo`. Run the following commands from that demo directory:
 
 ```bash
 cp .env.example .env                 # optional; Compose has matching defaults
@@ -26,9 +28,9 @@ docker compose ps
 docker compose logs -f simulator spark
 ```
 
-The first build installs Python packages and resolves Spark connector JARs. Kafka readiness is checked with its actual topic CLI, PostgreSQL with pg_isready, simulator with its refreshed control status, and Spark via a refreshed heartbeat emitted only while both queries are active. The simulator explicitly creates the topic idempotently before it reports healthy. Spark registers the configured fleet before starting its queries. Kafka may buffer telemetry while Spark starts. Application retries supplement Compose ordering.
+The first build installs Python packages and resolves Spark connector JARs. Kafka readiness is checked with its actual topic CLI, PostgreSQL with pg_isready, simulator with its refreshed control status, and Spark via a refreshed heartbeat emitted only while both queries are active. Controller health checks inspect the metadata quorum. This branch starts from fresh demo state after replacing the old single-node deployment; old checkpoints must not be attached to a newly initialized Kafka cluster. After all three brokers are healthy, the finite `kafka-init` job provisions and validates the topic. It exits successfully before simulator/Spark startup. The simulator validates the topic before it reports healthy. Spark registers the configured fleet before starting its queries. Kafka may buffer telemetry while Spark starts. Application retries supplement Compose ordering.
 
-Four long-running services share Compose's default network. Clients use `kafka:9092` and `postgres:5432`; no host Kafka/PostgreSQL ports are published. The optional Spark UI is bound only to [localhost:4040](http://localhost:4040). Spark uses `local[4]`, a 2 GB driver and three shuffle partitions. Set these and the source batch bound in `.env` for smaller machines.
+Nine long-running services share Compose's default network: `controller-1` through `controller-3`, `broker-1` through `broker-3`, simulator, Spark and PostgreSQL. A tenth service, `kafka-init`, is a finite initialization job and normally shows `Exited (0)` in `docker compose ps -a`. It reuses the simulator image; only the simulator service builds that image. Clients bootstrap through `broker-1:9092,broker-2:9092,broker-3:9092` and connect to `postgres:5432`; no host Kafka/PostgreSQL ports are published. The optional Spark UI is bound only to [localhost:4040](http://localhost:4040). Spark uses `local[4]`, a 2 GB driver and three shuffle partitions. Set these and the source batch bound in `.env` for smaller machines.
 
 ## Versions and compatibility
 
@@ -67,7 +69,15 @@ Events require UUIDs, UTC aware timestamps, registered matching types, a matchin
 
 ## Kafka and streaming behavior
 
-A single KRaft combined broker/controller runs without ZooKeeper. Topic `equipment.telemetry` has exactly three partitions, replication/minimum ISR 1, delete cleanup and seven-day retention. Automatic topic creation is disabled. The shared confluent producer uses equipment_id keys, idempotence and acks=all; partition choices are not hardcoded. Do not change partition count mid-demo.
+Three broker-only processes and three controller-only processes run without ZooKeeper, all using the pinned official Kafka JVM image. Controllers have unique node IDs 101–103 and listen on `CONTROLLER://:9093`; brokers have IDs 1–3 and listen on `BROKER://:9092`. Every node shares one cluster ID and the static voter list `101@controller-1:9093,102@controller-2:9093,103@controller-3:9093`. Each node has its own named data volume. YAML anchors keep shared Kafka settings in one place.
+
+Controllers replicate cluster metadata using a three-voter KRaft quorum; two voters are sufficient for quorum. Broker/controller communication coordinates topic metadata and leadership. Broker-to-broker traffic replicates telemetry records. Brokers advertise individually reachable addresses, such as `BROKER://broker-2:9092`. Clients discover partition leaders from broker metadata and send/fetch records directly; controllers do not carry the normal telemetry data path. Only brokers appear in client bootstrap lists. See [Kafka listener configuration](https://kafka.apache.org/39/security/listener-configuration/).
+
+Topic `equipment.telemetry` has three partitions and replication factor **2**: each partition has one leader copy and one follower copy on another broker. Kafka distributes replica assignments across the three brokers; IDs are not hardcoded into the publisher. After restarts, active leaders can temporarily differ from the balanced preferred assignments until Kafka performs its preferred-leader rebalance. `min.insync.replicas=2` and producer `acks=all` require both copies to be synchronized for acknowledged writes. If one copy is unavailable, leadership can fail over and reads can continue, but writes to affected partitions pause/fail until both replicas synchronize. Unaffected partitions can still accept writes. This is the selected durability/availability tradeoff, not a promise of uninterrupted writes during any single-broker outage.
+
+Kafka's consumer-offset and transaction-state topics also use replication factor 2; their partition counts are reduced to three for this local demo. The transaction-state minimum ISR is 2. These internal topics are distinct from the application topic and KRaft metadata log. Broker heaps are capped at 384 MB and controller heaps at 256 MB; Spark keeps its configurable 2 GB driver. These containers share one physical Mac, so replication demonstrates process failure recovery rather than protection from host failure.
+
+The application topic retains delete cleanup and seven-day retention. Automatic topic creation is disabled. The producer uses equipment_id keys, explicit `consistent_random` partitioning, idempotence and acks=all. Do not change partition count mid-demo.
 
 Each machine awaits delivery before generating its next event. A shared bounded producer queue and at most one pending payload per machine prevent unbounded buffering. Failed deliveries retry identical payloads and UUIDs; callbacks are polled and shutdown flush reports undelivered messages. An abrupt crash can lose unpublished data; there is no durable outbox. Application retries after ambiguous delivery can still create logical duplicate Kafka records.
 
@@ -75,25 +85,31 @@ Spark reads Kafka directly using its native connector, earliest on first startup
 
 The detector uses applyInPandasWithState, keyed by equipment identity, with checkpointed JSON state. It collects Arrow chunks for each bounded micro-batch equipment group, sorts by Kafka partition/offset, then ignores non-newer event timestamps. Each rule maintains pending abnormal start, active incident ID and consecutive recovery count. Default maximum observation gap is twice the sampling interval: a gap resets pending abnormality/recovery, never resolves an active fault. Duration uses observed event time, not wall-clock processing time; checkpointed backlog can satisfy it after a restart.
 
-## How the simulator creates a topic in Kafka
+## Separate topic provisioning
 
-The Kafka server runs the official Kafka image. Docker Compose configures its broker/controller roles, listeners and persistent log directory. Kafka never loads or executes the simulator's Python source files.
-
-In `simulator/producer.py`, `NewTopic(...)` constructs a local description of the desired topic. `AdminClient({'bootstrap.servers': 'kafka:9092'})` establishes access to the cluster, and `admin.create_topics(...)` sends a Kafka `CreateTopics` administration request over the network. Kafka's controller manages the metadata change; the broker creates the partition logs and stores received messages. The simulator waits on the returned futures and verifies that the topic has three partitions before publishing. Later `Producer.produce(...)` calls send telemetry records through a separate operation in the Kafka protocol.
+`config/kafka_topics.yaml` is the desired topic definition. The one-shot `kafka-init` service runs `python -m infrastructure.provision_topics` after all brokers report healthy. It checks three registered brokers, requests topic creation through Kafka's Admin API, waits for all replicas to synchronize, and validates the actual partition count, replica count, retention, cleanup policy and minimum ISR. Existing matching topics are accepted idempotently. Drift fails startup explicitly; the job does not silently delete topics, change partition counts or reassign replicas. For intentional changes, use reviewed administrative operations, or reset this disposable demo explicitly.
 
 ```text
-simulator container                         Kafka container
-NewTopic(name, partitions=3)                 Broker + KRaft controller
-          |                                            ^
-AdminClient.create_topics(...) --- Kafka protocol ------|
-Producer.produce(key, value) ----- Kafka protocol ------|
+config/kafka_topics.yaml
+          |
+kafka-init: AdminClient.create_topics() -- Kafka protocol --> brokers/controllers
+          | successful exit                                    |
+          v                                                    v
+simulator: Producer.produce(key, payload) -----------------> partition leader
+                                                              |
+                                                        follower replica
 ```
 
-This is explicit administrative creation, even though it runs in the same process as the producer. `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false` disables Kafka's implicit topic creation; it does not disable authorized explicit administration requests. Stopping the simulator leaves the topic and its retained messages in Kafka's persistent volume. Restarting the simulator accepts an existing topic and validates its partition count. It does not reconcile changed retention/configuration values on an existing topic: editing the creation arguments is not a migration.
+The simulator's `initialize()` now performs validation only. Its shared producer still sends the same keyed JSON contract. The Python library chooses partitions locally, discovers leaders through metadata and handles reconnection/retries. Spark's Kafka connector uses the same three broker bootstrap addresses; its processing/state/sinks are unchanged. Kafka never executes the client's Python source. The administrative request mechanism is described in the [Python AdminClient reference](https://docs.confluent.io/platform/current/clients/confluent-kafka-python/html/index.html) and [Kafka protocol](https://kafka.apache.org/39/design/protocol/).
 
-Kafka supports creation through both its [administration CLI](https://kafka.apache.org/39/operations/basic-kafka-operations/) and client APIs. The [Python AdminClient reference](https://docs.confluent.io/platform/current/clients/confluent-kafka-python/html/index.html) and [Kafka protocol specification](https://kafka.apache.org/39/design/protocol/) describe the request and response mechanism. Topic creation does not depend on the operating-system location of the client; it depends on network connectivity and the applicable Kafka permissions.
+To rerun the provisioning check after the cluster is ready:
 
-For this four-container local demo, application-startup provisioning keeps setup reproducible and small. For a shared deployment, our recommendation is to move topic provisioning into a reviewed deployment/admin step and let the runtime producer validate the existing topic. This separates topic lifecycle changes and creation permissions from telemetry publication. Supported declarative examples include [Confluent's Terraform provider](https://docs.confluent.io/cloud/current/clusters/terraform-provider.html) for Confluent Cloud and [Strimzi's Topic Operator](https://strimzi.io/docs/operators/latest/full/deploying.html) for Kubernetes. These are examples for future architectural comparison, not additional infrastructure in this demo. Kafka's [ACL documentation](https://kafka.apache.org/39/security/authorization-and-acls/) distinguishes administrative creation from publishing permissions.
+```bash
+docker compose run --rm --no-deps kafka-init
+docker compose exec simulator python -m infrastructure.inspect_cluster
+```
+
+Terraform can later take over topic ownership by importing existing topics and replacing this provisioning job. Terraform/operator tooling is not part of this branch. Source examples: [Kafka topic CLI](https://kafka.apache.org/39/operations/basic-kafka-operations/), [Confluent Terraform](https://docs.confluent.io/cloud/current/clusters/terraform-provider.html).
 
 ## Fault rules and lifecycle
 
@@ -133,10 +149,10 @@ Commands use atomic rename into `data/control/pending`; the simulator processes 
 
 ```bash
 # Topic and partition checks
-docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list
-docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic equipment.telemetry
+docker compose exec broker-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker-1:9092 --list
+docker compose exec broker-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker-1:9092 --describe --topic equipment.telemetry
 # Sample keys, partitions and values (bounded)
-docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic equipment.telemetry --from-beginning --max-messages 6 --property print.key=true --property print.partition=true --property print.offset=true
+docker compose exec broker-1 /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server broker-1:9092 --topic equipment.telemetry --from-beginning --max-messages 6 --property print.key=true --property print.partition=true --property print.offset=true
 # Raw archive: metadata plus original binary payloads, including malformed messages
 find data/telemetry -name '*.parquet' | head
 docker compose exec spark python -m stream_processor.inspect_archive --equipment GEN-001 --limit 5
@@ -168,18 +184,19 @@ python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m pytest tests/unit -q
 # Full real Kafka/Spark/PostgreSQL scenario test; fresh demo state required
-RUN_INTEGRATION=1 .venv/bin/python -m pytest tests/integration/test_deployment.py -v -s
+RUN_INTEGRATION=1 .venv/bin/python -m pytest tests/integration/test_deployment.py tests/integration/test_kafka_cluster.py -v -s
 # Actual PostgreSQL replay, uniqueness and rollback assertions (leaves no test data)
 docker compose exec -e RUN_DATABASE_TESTS=1 spark python -m pytest tests/integration/test_postgres.py -v
 ```
 
-The full integration test requires several minutes. It checks all partitions and keyed routing, both queries, normal flow, faults, evidence, deduplication, recurrence, temporary conditions, malformed archival, pending state across a Spark restart container recreation with persistent storage, and PostgreSQL outage/replay. It uses bounded polling. Run it on a fresh idle demo; intentionally injected faults from another terminal invalidate its normal-flow assumptions. Unit tests exercise all nine rules, validation, deterministic IDs, state serialization, stale/duplicate timestamps, gaps, isolated machines, ground truth and healthy telemetry.
+The full integration test requires several minutes. It checks all partitions and keyed routing, both queries, normal flow, faults, evidence, deduplication, recurrence, temporary conditions, malformed archival, pending state across a Spark restart, container recreation with persistent storage, and PostgreSQL outage/replay. It uses bounded polling. Run it on a fresh idle demo; intentionally injected faults from another terminal invalidate its normal-flow assumptions. The cluster tests additionally inspect replica placement, stop the active controller to verify election, stop a partition leader to verify leader failover and the ISR write pause, then restore it and verify acknowledged delivery. Run failure tests serially. Unit tests exercise topic configuration consistency and all nine rules, validation, deterministic IDs, state serialization, stale/duplicate timestamps, gaps, isolated machines, ground truth and healthy telemetry.
 
 ## Persistence, recovery and shutdown
 
 | State | Storage |
 |---|---|
-| Kafka log | named volume kafka_data at /var/lib/kafka/data |
+| Broker logs | named volumes broker_1_data through broker_3_data at /var/lib/kafka/data |
+| Controller metadata | named volumes controller_1_data through controller_3_data at /var/lib/kafka/data |
 | PostgreSQL | named volume postgres_data at /var/lib/postgresql/data |
 | Parquet archive | ./data/telemetry → /data/telemetry |
 | Independent checkpoints | ./data/checkpoints → /checkpoints (archive/, detection/) |
@@ -189,7 +206,8 @@ If changing an in-container storage path, update its Compose mount as well. Bind
 
 ```bash
 docker compose restart spark       # keeps pending detection and source progress
-docker compose restart kafka       # broker unavailable briefly; data persists
+docker compose restart broker-1    # affected writes pause until ISR recovers
+docker compose restart controller-1 # two other voters maintain quorum
 docker compose restart postgres    # failed sink batch replays after recovery
 docker compose stop                # safe pause
 docker compose down                # remove containers/network, retain state
@@ -202,7 +220,7 @@ Do not delete checkpoints to "fix" an ordinary restart. Changes to state schema,
 
 ## Limits and future mapping
 
-Single broker, local Spark and one PostgreSQL server provide no high availability. Both queries share an application process: failure/restart can interrupt both even though their source progress, sinks and checkpoints are independent. No late-event reconciliation, missing-device fault detection, producer outbox, file compaction, production auth/TLS or full observability platform is provided. Checkpointed state grows with registered machines, not total events; no idle state timeout is used because absence cannot resolve a fault. Historical statistics can be queried on demand; no telemetry or aggregates are duplicated into PostgreSQL.
+Kafka now demonstrates replicated storage and controller quorum recovery across processes. Local Spark and PostgreSQL remain single processes; all services still share one physical host. Both queries share an application process: failure/restart can interrupt both even though their source progress, sinks and checkpoints are independent. No late-event reconciliation, missing-device fault detection, producer outbox, file compaction, production auth/TLS or full observability platform is provided. Checkpointed state grows with registered machines, not total events; no idle state timeout is used because absence cannot resolve a fault. Historical statistics can be queried on demand; no telemetry or aggregates are duplicated into PostgreSQL.
 
 The component boundaries allow future simulator→real devices/Container Apps, Kafka→Event Hubs Kafka endpoint, Spark→Databricks, PostgreSQL→Azure Database for PostgreSQL and Parquet/checkpoints→ADLS Gen2. Such migration still requires authentication, network, storage and deployment work. This deliverable ends at fault persistence; Jira, Power BI, ML, work orders and technician dispatch remain outside scope.
 
