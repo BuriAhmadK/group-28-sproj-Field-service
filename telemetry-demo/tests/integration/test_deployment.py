@@ -54,7 +54,7 @@ def test_complete_demo():
     # Native consumer confirms actual keyed traffic on all partitions.
     probe = '''import json
 from confluent_kafka import Consumer
-c=Consumer({'bootstrap.servers':'kafka:9092','group.id':'integration-'+__import__('uuid').uuid4().hex,'auto.offset.reset':'earliest','enable.auto.commit':False})
+c=Consumer({'bootstrap.servers':'broker-1:9092,broker-2:9092,broker-3:9092','group.id':'integration-'+__import__('uuid').uuid4().hex,'auto.offset.reset':'earliest','enable.auto.commit':False})
 c.subscribe(['equipment.telemetry']); keys={}; partitions=set(); end=__import__('time').monotonic()+30
 while __import__('time').monotonic()<end:
  m=c.poll(1)
