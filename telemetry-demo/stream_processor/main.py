@@ -25,7 +25,7 @@ def main():
     spark.sparkContext.setLogLevel('WARN')
     def source():
         return (spark.readStream.format('kafka')
-                .option('kafka.bootstrap.servers', os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'kafka:9092'))
+                .option('kafka.bootstrap.servers', os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'broker-1:9092,broker-2:9092,broker-3:9092'))
                 .option('subscribe', os.getenv('KAFKA_TELEMETRY_TOPIC', 'equipment.telemetry'))
                 .option('startingOffsets', 'earliest').option('failOnDataLoss', 'true')
                 .option('maxOffsetsPerTrigger', os.getenv('MAX_OFFSETS_PER_TRIGGER', '10000')).load())
