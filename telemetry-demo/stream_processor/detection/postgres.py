@@ -1,36 +1,12 @@
 import json
 import logging
-import os
-import time
-from pathlib import Path
-import psycopg
 from psycopg.types.json import Jsonb
+from database.connection import connect
 
 log = logging.getLogger(__name__)
 
 
-def connect():
-    return psycopg.connect(host=os.getenv('POSTGRES_HOST', 'postgres'), port=int(os.getenv('POSTGRES_PORT', '5432')),
-                          dbname=os.getenv('POSTGRES_DB', 'telemetry_db'), user=os.getenv('POSTGRES_USER', 'telemetry'),
-                          password=os.getenv('POSTGRES_PASSWORD', 'local_demo_password'), connect_timeout=5)
-
-
-def initialize(fleet):
-    for attempt in range(10):
-        try:
-            with connect() as connection:
-                connection.execute(Path('database/init.sql').read_text())
-                for identity, metadata in fleet.registry().items():
-                    connection.execute('INSERT INTO equipment(equipment_id,equipment_type,equipment_name) VALUES (%s,%s,%s) ON CONFLICT(equipment_id) DO UPDATE SET equipment_name=EXCLUDED.equipment_name,equipment_type=EXCLUDED.equipment_type',
-                                       (identity, metadata['equipment_type'], metadata['equipment_name']))
-            return
-        except psycopg.OperationalError:
-            log.exception('Database initialization failed attempt=%s', attempt+1)
-            time.sleep(min(2**attempt, 10))
-    raise RuntimeError('PostgreSQL unavailable')
-
-
-def persist(connection, event):
+def save_fault_event(connection, event):
     """Replay guard precedes INSERT so replayed old OPENs cannot conflict with a newer OPEN."""
     event = dict(event)
     existing = connection.execute('SELECT source_partition,last_source_offset,status FROM equipment_faults WHERE fault_id=%s FOR UPDATE', (event['fault_id'],)).fetchone()
@@ -48,10 +24,23 @@ def persist(connection, event):
         from psycopg import sql
         connection.execute(sql.SQL('INSERT INTO equipment_faults ({}) VALUES ({})').format(
             sql.SQL(',').join(map(sql.Identifier, fields)), sql.SQL(',').join(sql.Placeholder() for _ in fields)), values)
+    if not existing:
+        save_fault_transition(connection, event, 'OPENED', event['detected_at'],
+                              backfilled=event['status'] == 'RESOLVED')
+    if event['status'] == 'RESOLVED':
+        save_fault_transition(connection, event, 'RESOLVED', event['resolved_at'])
     return True
 
 
-def write_batch(frame, batch_id):
+def save_fault_transition(connection, event, transition, occurred_at, backfilled=False):
+    connection.execute('''INSERT INTO fault_transitions
+        (fault_id,transition,occurred_at,evidence,configuration_version,backfilled)
+        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING''',
+        (event['fault_id'], transition, occurred_at, Jsonb(event['evidence']),
+         event['evidence'].get('configuration_version'), backfilled))
+
+
+def write_fault_batch(frame, batch_id):
     # Consume the complete stateful result even when there are no fault outputs.
     count = 0
     try:
@@ -61,7 +50,7 @@ def write_batch(frame, batch_id):
                                     F.get_json_object('payload', '$.last_source_offset').cast('long'))
             for row in ordered.collect():
                 event = json.loads(row.payload)
-                count += int(persist(connection, event))
+                count += int(save_fault_event(connection, event))
                 log.debug('Fault lifecycle %s %s', event['fault_id'], event['status'])
         log.info('Committed detection batch=%s lifecycle_writes=%s', batch_id, count)
     except Exception:

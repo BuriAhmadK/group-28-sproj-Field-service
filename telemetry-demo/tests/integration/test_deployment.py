@@ -133,3 +133,49 @@ def test_restored_sustained_start_matches_injection():
     assert starts, 'run the complete demo test first'
     began=datetime.fromisoformat(sql("SELECT evidence->>'abnormal_started_at' FROM equipment_faults WHERE equipment_id='COMP-001' AND fault_type='SUSTAINED_LOW_DISCHARGE_PRESSURE' ORDER BY detected_at DESC LIMIT 1"))
     assert 0 <= (began-max(starts)).total_seconds() < 5
+
+
+def test_analytics_pipeline_replay_and_statistics_reconcile():
+    """Real Kafka -> bronze -> silver -> gold, including an ambiguous delivery retry."""
+    publish = '''import json
+from common.config import fleet
+from simulator.equipment import Machine
+from confluent_kafka import Producer as KafkaProducer
+import os
+spec=fleet().types['generator']
+event=Machine('GEN-009','generator',spec,42).step(1)
+producer=KafkaProducer({'bootstrap.servers':os.environ['KAFKA_BOOTSTRAP_SERVERS'],'acks':'all'})
+topic=os.environ['KAFKA_TELEMETRY_TOPIC']
+for payload in [event.model_dump_json(),event.model_dump_json()]:
+ producer.produce(topic,key='GEN-009',value=payload)
+changed=event.model_copy(deep=True)
+changed.readings['engine_temperature']+=1
+producer.produce(topic,key='GEN-009',value=changed.model_dump_json())
+assert producer.flush(30)==0
+print(event.event_id)
+'''
+    event_id=compose('exec','-T','simulator','python','-c',publish).splitlines()[-1]
+    wait_for(lambda: sql(f"SELECT count(*) FROM silver.source_records WHERE event_id='{event_id}'")=='3')
+    assert sql(f"SELECT outcome FROM silver.source_records WHERE event_id='{event_id}' ORDER BY kafka_offset")=='ACCEPTED\nDUPLICATE\nREJECTED'
+    assert sql(f"SELECT count(*) FROM silver.sensor_readings WHERE event_id='{event_id}'")=='5'
+    assert sql(f"SELECT reason_code FROM silver.rejected_records WHERE event_id='{event_id}'")=='EVENT_ID_CONFLICT'
+    compose('restart','spark')
+    wait_for(lambda: sql("SELECT count(*) FROM gold.equipment_status WHERE telemetry_status='LIVE'")=='30')
+    ready = "import json,time; from pathlib import Path; s=json.loads(Path('/tmp/spark-status.json').read_text()); assert time.time()-s['updated_at']<30 and set(s['queries'])=={'telemetry_archive','fault_detection','telemetry_curated'}; print('ready')"
+    wait_for(lambda: compose('exec','-T','spark','python','-c',ready)=='ready')
+    assert sql(f"SELECT count(*) FROM silver.source_records WHERE event_id='{event_id}'")=='3'
+    # One SQL statement sees a consistent snapshot across both sides of the join.
+    assert sql('''WITH detail AS (
+        SELECT equipment_id,sensor_name,date_trunc('minute',event_time) AS minute_start,
+               configuration_version,count(*) AS sample_count,sum(value) AS value_sum,
+               min(value) AS minimum_value,max(value) AS maximum_value,
+               count(*) FILTER(WHERE threshold_breached) AS threshold_breach_count
+        FROM silver.telemetry_events JOIN silver.sensor_readings USING(event_id)
+        GROUP BY 1,2,3,4)
+        SELECT count(*) FROM detail d FULL JOIN gold.sensor_minute_summary g
+        USING(equipment_id,sensor_name,minute_start,configuration_version)
+        WHERE d.sample_count IS DISTINCT FROM g.sample_count
+           OR abs(d.value_sum-g.value_sum)>0.000001
+           OR d.minimum_value IS DISTINCT FROM g.minimum_value
+           OR d.maximum_value IS DISTINCT FROM g.maximum_value
+           OR d.threshold_breach_count IS DISTINCT FROM g.threshold_breach_count''')=='0'

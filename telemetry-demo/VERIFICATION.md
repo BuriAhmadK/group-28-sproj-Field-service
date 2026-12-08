@@ -1,5 +1,61 @@
 # Implementation and verification
 
+## Bronze, silver and gold — 8 December 2026
+
+Added a responsibility-based processor structure and an architecture/navigation guide
+in `docs/ARCHITECTURE.md`. Bronze retains the original Parquet path and checkpoint;
+a third streaming query reads committed bronze files into PostgreSQL silver detail,
+source outcomes/quarantine and latest state. Newly accepted events increment gold
+minute statistics in the same transaction. Gold also exposes incident facts, daily
+fault counts, current fleet freshness and daily data-quality views. Operational fault
+detection remains a separate Kafka fast path, now with opening/resolution history
+and configuration provenance. Existing SQL schemas are upgraded through ordered,
+checksummed migrations; historical transition backfills are explicitly identified.
+
+### Executed verification
+
+Testing used a disposable copy of the demo and a separate Compose project,
+`group28-medallion-check`, with dedicated volumes/bind directories and no host
+Spark UI port. Existing `group28-telemetry` volumes and repository runtime data were
+not reset or used for fault injection. The disposable test deployment, volumes and
+temporary data were removed after verification.
+
+| Check | Result |
+|---|---|
+| Compose configuration, image builds, complete deployment | Passed; nine services healthy and provisioning job exited successfully |
+| Final-image unit tests | 57 passed |
+| Actual PostgreSQL tests | 6 passed, including original sink replay/rollback, silver/gold atomicity, deduplication, conflicts, late events, freshness, immutable transitions and migration checks |
+| Upgrade from the original schema | Passed in a separate temporary database; existing resolved incident retained, history marked backfilled |
+| Existing full deployment/recovery suite | 3 passed in 176.20 seconds; sustained state/restart, container recreation with retained data, PostgreSQL outage/replay |
+| New actual Kafka → bronze → silver → gold test | Passed in 29.66 seconds; duplicate/conflicting payloads, checkpoint restart and complete statistics reconciliation |
+| Compilation and Git whitespace checks | Passed |
+
+The final combined in-image unit/database run reported **63 passed in 4.97 seconds**.
+The three existing deployment tests and the new analytics test were executed
+separately. The analytics test's single-statement reconciliation compared every
+gold minute count, sum, minimum, maximum and threshold-breach count against the
+underlying silver detail, without inconsistent snapshots during concurrent writes.
+
+During verification an earlier combined test collection found duplicate module
+basenames; the new files are now named `test_layer_contracts.py` and
+`test_layer_storage.py`, and combined collection passes. The upgrade test also
+required explicitly supplying the configured credential when opening its disposable
+database, since the existing connection's informational DSN omits the password.
+Both test-harness corrections were included before the final passing run.
+
+### Remaining boundaries
+
+No Jira HTTP integration or Power BI report was authored. The change prepares
+reporting contracts and documents future integration ownership. Gold freshness is
+a query-time current-state classification, not an offline incident/history. Late
+silver events revise analytical minutes but do not retrospectively correct live
+fault decisions. Reporting views are computed on demand; only minute statistics
+are materialized. Source detail has no automatic retention or compaction policy,
+and the writer intentionally targets demo throughput on one driver. No host-loss,
+large-scale load, cloud deployment or independent-database-restore guarantee is
+claimed. Kafka failover tests were not repeated because Kafka configuration and
+publishing logic were unchanged.
+
 ## Current branch: multi-node Kafka — 8 December 2026
 
 Implemented on `feature/kafka-multi-node-cluster`, based on the existing SProj repository. The deployment now contains three dedicated Kafka brokers (node IDs 1–3), three dedicated KRaft controllers (101–103), simulator, Spark and PostgreSQL. A finite `kafka-init` service provisions the application topic before the clients start. All Kafka services use the existing pinned native ARM64 `apache/kafka:3.9.1` image. Custom application images are tagged `1.1.0`.

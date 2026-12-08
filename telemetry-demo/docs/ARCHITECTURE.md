@@ -1,0 +1,248 @@
+# Architecture and code navigation
+
+## The organizing philosophy
+
+Organize code by the responsibility it owns. Keep business decisions readable
+without requiring a Spark session or database. Make storage and streaming explicit
+at the edges. Introduce an abstraction when there are real implementations to share,
+not simply because another backend might exist someday.
+
+Bronze, silver and gold describe data contracts, not three required technologies.
+This demo uses immutable Parquet for source evidence and PostgreSQL schemas for
+validated detail and reporting. It is a local medallion implementation, not a claim
+of a managed lakehouse or a distributed transaction across every layer.
+
+Two paths have different latency requirements:
+
+```text
+                                  +--> detection --> operational incidents/history
+Simulator --> Kafka --------------+
+                                  +--> bronze Parquet --> silver PostgreSQL
+                                                            |
+                                                            +--> gold PostgreSQL
+                                                                 statistics/views
+```
+
+The operational detector reads Kafka directly so it does not wait for the archive's
+30-second trigger. Historical analytics reads the committed bronze archive: a
+reporting failure can be replayed independently of incident detection. Validation
+is shared through `common/telemetry.py`; neither path learns faults from simulator
+scenario labels. Detection and curation have separate checkpoints but currently
+share a Spark process, so process failure can interrupt both.
+
+## Read the code in this order
+
+```text
+telemetry-demo/
+  common/
+    telemetry.py                 Wire contract and strict validation
+    provenance.py                Stable hash of fleet/rules configuration
+    config.py                    Fleet, rules and scenario definitions
+  stream_processor/
+    main.py                      Composition root: wire dependencies and start queries
+    settings.py                  Validated runtime paths, intervals and batch bounds
+    sources.py                   Kafka source construction
+    schemas.py                   Spark's best-effort wire parser
+    supervision.py               Query failures, progress and heartbeat
+    bronze/
+      archive.py                 Preserve original bytes plus source coordinates
+    silver/
+      validation.py              Pure event/rejection conversion and fingerprinting
+      postgres.py                Detail, deduplication, quarantine and latest state
+      stream.py                  Read bronze; commit silver and gold per micro-batch
+    gold/
+      minute_summaries.py         Pure accumulation and incremental SQL persistence
+    detection/
+      lifecycle.py               Pure fault transition decisions
+      state.py                   Spark's checkpointed-state adapter
+      postgres.py                Incident persistence and immutable transitions
+      stream.py                  Start the operational detection query
+    inspect_archive.py           Read-only bronze inspection CLI
+  database/
+    init.sql                     Original equipment/incident schema
+    connection.py                Shared PostgreSQL connection configuration
+    initialize.py                Migrate, register fleet and processing configuration
+    migrate.py                   Ordered SQL migration runner with checksum protection
+    migrations/
+      001_silver_and_incident_history.sql
+      002_gold_reporting.sql
+  config/                        Domain configuration, not executable orchestration
+  simulator/                     Synthetic device behavior and manual scenario controls
+  infrastructure/                Kafka topic ownership and cluster inspection
+  scripts/                       Human-facing operations and verification
+  tests/
+    unit/                        Business contracts without running services
+    integration/                 Real Spark/Kafka/PostgreSQL boundaries and recovery
+```
+
+`main.py` should remain a map of the application. It should not acquire SQL,
+threshold logic, payload cleanup, or reporting calculations. A `stream.py` owns
+Spark wiring; a `postgres.py` owns persistence for its feature. Functions are named
+with verbs (`validate_archived_message`, `save_latest_equipment`,
+`add_event_to_minutes`); datasets use nouns describing their grain. Avoid generic
+`manager`, `helper`, `utils`, and deep inheritance hierarchies.
+
+New code depends on contracts in `common`, not simulator internals. Domain logic
+must not depend on gold. Gold may depend on validated detail and operational facts.
+SQL schema and view definitions live together in versioned migrations rather than
+being scattered through the Spark composition root.
+
+## Bronze: evidence at Kafka-record grain
+
+One archived row represents one Kafka record. Original key/value bytes, topic,
+partition and offset are authoritative. Equipment/type/time columns are only
+best-effort routing hints; they do not certify validation. Invalid messages and
+Kafka tombstones are preserved. Logical duplicate deliveries remain in bronze.
+
+Files remain at `data/telemetry/equipment_type=...` intentionally: naming a layer
+does not justify moving a live archive or invalidating existing checkpoints.
+The native Spark file sink's `_spark_metadata` identifies committed files. Readers
+must respect it. Do not rewrite, compact, rename or delete files beneath the active
+sink; a future compaction job should write a separate managed dataset.
+
+No date partition or raw retention change is applied automatically to the existing
+archive. Date partitioning, retention and compaction need an explicit migration
+with a new output/checkpoint, not an in-place change to a running file sink.
+
+## Silver: trusted detail and input accountability
+
+| Dataset | Grain | Why it exists |
+|---|---|---|
+| `silver.telemetry_events` | One accepted event UUID | Typed equipment/time/error fields, source lineage and configuration version |
+| `silver.sensor_readings` | One event UUID + sensor name | Numeric value, canonical unit and threshold-breach flag for SQL analysis |
+| `silver.source_records` | One topic + partition + offset | Record every accepted, duplicate or rejected delivery without counting retries |
+| `silver.rejected_records` | View of rejected source records | Original bytes/key and actionable reason, including event-ID content conflicts |
+| `silver.equipment_latest` | One machine | Quick current readings plus event time and last accepted receipt time |
+
+The sensor table uses numeric rows rather than one physical table per equipment
+type. This deliberately revisits the earlier per-type-table suggestion: the wire
+contract is already sensor-keyed, and a normalized reading table makes sensors
+queryable without schema migrations for every new sensor. Values remain numeric;
+JSONB is only a convenience snapshot in the latest-state table. The tradeoff is
+five reading rows per current event and a join for historical queries. New sensors
+still require an approved wire-contract/configuration change.
+
+Abnormal physical readings are valid silver data. `threshold_breached` means that
+at least one configured sensor threshold was crossed, including a sustained rule
+whose duration has not yet qualified. It does not mean a fault incident opened.
+Error codes remain on the event. Rule configuration and units are versioned.
+
+A repeated Kafka location is a replay and has no effect. A new location with an
+existing event UUID and identical normalized content is a duplicate delivery.
+Changed content with the same UUID is quarantined as `EVENT_ID_CONFLICT`. Formatting
+and JSON property order do not create a content conflict. Duplicate deliveries
+cannot refresh a machine's freshness or inflate statistics.
+
+Late valid events remain in history and update the appropriate historical minute.
+They cannot replace newer latest readings. The operational detector deliberately
+retains its existing policy of ignoring non-newer event timestamps; this change
+does not implement retrospective correction of incident decisions.
+
+`received_at` is bronze `archived_at`, the first durable pipeline observation time,
+not a claim of device transmission or broker receipt time. Kafka's own timestamp
+remains in bronze. Archive backlog therefore affects analytics latency; freshness
+also checks the event timestamp so replayed old data is not marked live. Future
+clock-skew limits and trusted gateway timestamps require a real-device contract.
+
+## Gold: useful datasets, not just aggregation
+
+| Dataset | Stored or view | Grain / interpretation |
+|---|---|---|
+| `gold.sensor_minute_summary` | Incrementally stored table | Equipment + sensor + UTC minute + processing configuration |
+| `gold.fault_incidents` | SQL view | One incident, enriched with equipment, duration and opening provenance |
+| `gold.daily_fault_summary` | SQL view | Detection day + equipment type + fault + severity |
+| `gold.equipment_status` | SQL view | One machine with LIVE/STALE/NO_DATA and current open-fault counts |
+| `gold.daily_data_quality` | SQL view | Bronze receipt day with accepted/duplicate/rejected delivery counts |
+
+Gold can contain a detailed incident fact as well as aggregates. The operational
+`equipment_faults` table owns the mutable lifecycle needed by future service work;
+`gold.fault_incidents` presents that lifecycle for reporting without a second writer
+or a separate copy to synchronize. Open incident duration is null until resolution.
+Sensor-recovery duration is not repair time, downtime, or a service SLA.
+
+Minute statistics preserve count, sum, min, max and threshold-breach count. The
+average is generated as sum/count; combining minutes requires weighted averages,
+not averaging averages. Sparse and partial minutes are allowed, including the
+current minute. Counts describe actual accepted samples, not a promised 60 samples
+or a count of continuous abnormal seconds. Late arrivals can revise old minutes.
+Configuration versions have separate rows so different threshold/unit definitions
+are not silently merged.
+
+Daily fault counts describe incidents detected on that UTC date and their CURRENT
+status. They are not an end-of-day backlog snapshot. Daily quality counts count
+deliveries, not distinct sensor readings. Views compute their results when queried;
+only minute statistics are materialized. Consider scheduled materialization when
+actual report load justifies it.
+
+Fleet freshness uses query time, so silence turns into STALE even without an
+incoming event. NO_DATA distinguishes a machine never seen by silver. LIVE means
+fresh telemetry, not healthy equipment. The default stale interval is 120 seconds,
+allowing ordinary 30-second archive and 10-second curation triggers. This is a
+current-state view, not a persisted offline incident/history or a diagnosis that a
+machine is powered off.
+
+## Operational history and provenance
+
+`fault_transitions` appends OPENED and RESOLVED snapshots in the same transaction
+as the incident change. Repeated observations update the current incident, not the
+opening evidence. Unique transition keys prevent duplicate history on replay.
+Existing incidents receive explicitly marked `backfilled=true` history; their
+original opening evidence cannot be reconstructed from the old mutable row.
+
+`processing_configurations` stores a SHA256-addressed fleet/rule document. New
+silver events and incident evidence carry its version. Replaying an old archive
+for the first time uses the configuration doing that processing; it does not imply
+we know which historical configuration existed at device emission time. Changes to
+rules/fleet still require a deliberate detector-state migration; settings must not
+silently reinterpret active checkpoint state.
+
+## Transactions, recovery and growth
+
+Curation reads at most `SILVER_MAX_FILES_PER_TRIGGER` bronze files per batch and
+iterates rows on the driver. Accepted events, readings, outcomes, latest state and
+minute increments commit in ONE PostgreSQL transaction. A failed commit fails the
+query; checkpoint replay skips already committed source locations. Replaying after
+a committed-but-uncheckpointed batch cannot add the same minute contribution twice.
+This follows Spark's requirement to make `foreachBatch` side effects idempotent.
+There is no atomic transaction spanning bronze, detection and analytical curation.
+A fault can appear before its corresponding analytical readings.
+
+The current writer is intentionally single-driver for a 30-event/second demo.
+File limits bound a normal batch, not an absolute row/memory limit for arbitrarily
+large historical files. Scale-out will need staging/COPY and set-based merges or
+partitioned writers; preserve the same keys and transactional guarantees.
+PostgreSQL detail currently has no automated retention/partitioning and should not
+be presented as an unlimited telemetry warehouse. At one event/second per machine,
+30 machines produce about 2.59 million events and 12.96 million sensor rows/day.
+For longer-lived deployments, plan retention and move colder silver detail to
+managed columnar storage while keeping the operational/reporting interfaces clear.
+
+New numbered migrations apply on startup even for existing PostgreSQL volumes.
+Applied SQL files are immutable and checksummed; add another migration to change
+the schema. Bronze and detector checkpoint paths are preserved; curation has its
+own new `data/checkpoints/silver` checkpoint and initially backfills committed
+bronze. Ordinary startup does not delete existing state. Backfill may temporarily
+lag the live detector.
+
+Keep bronze metadata/checkpoints and PostgreSQL backups consistent. Restoring an
+older database while keeping newer checkpoints can skip committed data; deleting
+checkpoints alone is not a supported recovery procedure. Rebuilding analytics under
+new validation/rules requires an explicit coordinated rebuild of silver outcomes,
+detail, latest state and minute summaries, without changing operational incidents.
+No destructive rebuild is performed automatically.
+
+## Where future features belong
+
+- Jira: a separate `integrations/jira/` boundary, with a transactional outbox owned
+  by the incident write transaction. Never put HTTP ticket creation inside Spark's
+  state function. No integration placeholders or ticket fields are added yet.
+- Power BI: read the named `gold` datasets using a restricted reporting identity.
+  It should not parse raw bytes or own fault detection.
+- New report: define its grain and meaning first; add a gold view or explicitly
+  materialized table through a migration. Add Python only if computation needs it.
+- New equipment/sensor/rule: update the shared contract/configuration and its
+  tests; evaluate detector checkpoint migration before deployment.
+
+References: [medallion responsibilities](https://learn.microsoft.com/en-us/azure/databricks/lakehouse/medallion),
+[Spark 3.5.6 streaming and foreachBatch](https://spark.apache.org/docs/3.5.6/structured-streaming-programming-guide.html#foreachbatch),
+[PostgreSQL INSERT/ON CONFLICT](https://www.postgresql.org/docs/16/sql-insert.html).
