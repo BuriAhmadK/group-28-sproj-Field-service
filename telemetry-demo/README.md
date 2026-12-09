@@ -24,8 +24,17 @@ flowchart TD
 
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the code structure, naming
 philosophy, data contracts, storage decisions, replay guarantees and extension
-points. `stream_processor/main.py` is the composition root; `bronze/`, `silver/`,
-`gold/` and `detection/` own separate responsibilities. PostgreSQL schema changes
+points. `stream_processor/main.py` starts three ongoing jobs:
+
+- `bronze/archive_raw_telemetry.py`: Kafka → original Parquet files.
+- `detection/detect_faults.py`: an independent Kafka read → live fault incidents.
+- `silver/process_archived_telemetry.py`: new Parquet files → validated readings
+  and gold minute summaries. This job does not read Kafka or generate incidents.
+
+`read_kafka_telemetry.py` is where Kafka sources are defined. `save_validated_telemetry.py`
+and `save_fault_incidents.py` contain their respective PostgreSQL writes.
+`gold/minute_summaries.py` keeps its existing name; the [gold dataset index](stream_processor/gold/README.md)
+points to incident and other reporting views implemented in SQL. PostgreSQL schema changes
 live in ordered, checksummed `database/migrations/` files.
 
 Gold includes incident facts, daily fault counts, current fleet status and data

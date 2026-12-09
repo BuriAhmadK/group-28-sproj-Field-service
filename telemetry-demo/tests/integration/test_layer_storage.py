@@ -10,9 +10,9 @@ from common.provenance import processing_configuration
 from database.connection import connect
 from database.migrate import apply_migrations
 from simulator.equipment import Machine
-from stream_processor.detection.postgres import save_fault_event
+from stream_processor.detection.save_fault_incidents import save_fault_event
 from stream_processor.gold.minute_summaries import add_event_to_minutes, save_minute_summaries
-from stream_processor.silver.postgres import save_archived_message
+from stream_processor.silver.save_validated_telemetry import validate_and_save_archived_message
 from stream_processor.silver.validation import ArchivedMessage
 
 pytestmark = pytest.mark.skipif(os.getenv('RUN_DATABASE_TESTS') != '1', reason='requires actual PostgreSQL')
@@ -40,7 +40,7 @@ def test_atomic_layers_duplicates_conflicts_lateness_and_quality(database):
     def ingest(event, offset, payload=None):
         raw = payload if payload is not None else event.model_dump_json().encode()
         source = ArchivedMessage(topic, 0, offset, now, b'GEN-001', raw)
-        accepted, readings, outcome = save_archived_message(database, source, equipment, detection, version)
+        accepted, readings, outcome = validate_and_save_archived_message(database, source, equipment, detection, version)
         if accepted:
             add_event_to_minutes(summaries, accepted, readings, version)
         return outcome
@@ -90,7 +90,7 @@ def test_freshness_distinguishes_silence_backlog_and_no_data(database):
     event = Machine('GEN-002','generator',equipment.types['generator'],42).step(1)
     event.timestamp = now-timedelta(minutes=10)
     source = ArchivedMessage('test-'+uuid4().hex,0,0,now,b'GEN-002',event.model_dump_json().encode())
-    save_archived_message(database, source, equipment, detection, version)
+    validate_and_save_archived_message(database, source, equipment, detection, version)
     assert database.execute("SELECT telemetry_status FROM gold.equipment_status WHERE equipment_id='GEN-002'").fetchone()[0] == 'STALE'
     database.execute("UPDATE silver.equipment_latest SET event_time=%s WHERE equipment_id='GEN-002'", (now,))
     assert database.execute("SELECT telemetry_status FROM gold.equipment_status WHERE equipment_id='GEN-002'").fetchone()[0] == 'LIVE'

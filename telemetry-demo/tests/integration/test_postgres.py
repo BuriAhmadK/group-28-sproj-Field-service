@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 import psycopg
 from database.connection import connect
-from stream_processor.detection.postgres import save_fault_event
+from stream_processor.detection.save_fault_incidents import save_fault_event
 
 pytestmark = pytest.mark.skipif(os.getenv('RUN_DATABASE_TESTS') != '1', reason='requires real PostgreSQL from Spark container')
 

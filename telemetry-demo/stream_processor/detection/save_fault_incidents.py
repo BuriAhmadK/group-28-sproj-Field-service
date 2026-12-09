@@ -1,3 +1,8 @@
+"""Save operational incidents and transition history in PostgreSQL.
+
+This module owns writes to equipment_faults and fault_transitions. Gold incident
+reporting is a SQL view over those records, defined by the database migrations.
+"""
 import json
 import logging
 from psycopg.types.json import Jsonb

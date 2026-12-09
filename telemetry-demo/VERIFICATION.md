@@ -1,5 +1,59 @@
 # Implementation and verification
 
+## Processing names and two-path clarity — 9 December 2026
+
+Retained direct Kafka fault detection alongside Kafka-to-Parquet archival and a
+separate Parquet-to-silver/gold historical processor. Renamed the two `stream.py`
+entry points to `detect_faults.py` and `process_archived_telemetry.py`, and their
+`postgres.py` writers to `save_fault_incidents.py` and
+`save_validated_telemetry.py`. Kafka source construction is now explicitly named
+`read_kafka_telemetry.py`; bronze writing is `archive_raw_telemetry.py`.
+`minute_summaries.py`, SQL migrations, rule logic, query IDs and checkpoint paths
+were retained. The Spark image is tagged `1.2.1`.
+
+`main.py` names the two separate Kafka read plans before starting the three jobs.
+Each entry point describes its input/output and purpose. The architecture guide
+now traces the exact source, processing, storage and checkpoint for each job and
+records validation, duplicate, late-event and replay policies. The gold README
+indexes the incident/status/quality SQL views so they are discoverable alongside
+the Python minute-summary calculation. Live UUID-content conflict detection
+remains a documented limitation; this clarity change does not add another topic
+or change detector semantics.
+
+### Executed checks
+
+Testing used a disposable repository copy, temporary bind directories and the
+separate Compose project `group28-telemetry-naming-check`. Original demo runtime
+data and volumes were not used or reset. No other containers were running at the
+start of this task.
+
+| Check | Result |
+|---|---|
+| Host unit suite | 63 passed in 5.08 seconds |
+| Final-image unit and actual PostgreSQL suites | 69 passed in 6.03 seconds: 63 unit plus 6 database tests |
+| Full real Kafka/Spark/PostgreSQL deployment suite | All 4 passed in 214.27 seconds |
+| Compose validation, image build and complete startup | Passed; nine services healthy and topic provisioning exited successfully |
+| Compilation, renamed-import inspection and Git whitespace | Passed |
+
+Six additional unit cases exercise the actual live state adapter and archived
+validation contract: healthy/abnormal acceptance, malformed and invalid readings,
+duplicate timestamps, preserved event/configuration provenance, and late history
+that does not rewrite live incident decisions. Live tests exercise pending
+sustained state across restart, container recreation with persistent state,
+PostgreSQL outage/replay, duplicate/conflicting deliveries, and reconciliation of
+all gold minute statistics against silver detail.
+
+For shutdown, the simulator was stopped first. Kafka end offsets were inspected
+and compared with committed archive/detection checkpoints and silver source-record
+counts. All three partitions were drained: end offsets 3456/2880/2307, totaling
+8,643 input records. Spark was then stopped before the remaining infrastructure.
+The disposable test containers, network, volumes and temporary data were removed;
+the user's original demo data and volumes were retained.
+
+Kafka topology, rule thresholds, data contracts and SQL migration contents were
+unchanged. No new Jira or Power BI connection, deployment isolation or retrospective
+incident correction is claimed.
+
 ## Bronze, silver and gold — 8 December 2026
 
 Added a responsibility-based processor structure and an architecture/navigation guide

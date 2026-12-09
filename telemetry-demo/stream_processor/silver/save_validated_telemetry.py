@@ -1,4 +1,8 @@
-"""Persist validated detail, input outcomes and latest state in one transaction."""
+"""Validate archived messages and save analytical detail in PostgreSQL.
+
+Input outcomes, accepted events, numeric readings, and latest state share the
+transaction opened by process_archived_telemetry.py. No incident writes occur here.
+"""
 from psycopg.types.json import Jsonb
 
 from stream_processor.silver.validation import (
@@ -16,7 +20,7 @@ def save_source_outcome(connection, message, outcome, version, event_id=None, re
          message.payload if rejection else None, message.key if rejection else None, version))
 
 
-def save_archived_message(connection, message, equipment, detection, version):
+def validate_and_save_archived_message(connection, message, equipment, detection, version):
     """Return (new_event, readings, outcome); source and event identities guard replay."""
     if connection.execute('''SELECT 1 FROM silver.source_records
         WHERE kafka_topic=%s AND kafka_partition=%s AND kafka_offset=%s''',

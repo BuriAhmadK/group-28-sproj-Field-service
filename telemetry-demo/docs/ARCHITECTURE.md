@@ -1,5 +1,49 @@
 # Architecture and code navigation
 
+## Start here: what runs, and what reads from where?
+
+`main.py` starts one Spark application containing three long-running queries.
+Starting one query does not wait for it to finish before starting the next.
+
+| Job entry point | Reads from | Processing | Saves to |
+|---|---|---|---|
+| `bronze/archive_raw_telemetry.py` | Kafka topic `equipment.telemetry` | Preserve original bytes and source metadata | Raw Parquet files (bronze) |
+| `detection/detect_faults.py` | The same Kafka topic, independently | Validate messages; compare readings with rules; maintain sustained/recovery state | PostgreSQL incidents and transition history |
+| `silver/process_archived_telemetry.py` | Committed bronze Parquet files | Validate, deduplicate, save numeric readings, calculate minute statistics | PostgreSQL silver tables and gold minute table |
+
+The incident writer updates `equipment_faults`. The SQL view
+`gold.fault_incidents` exposes those records for reporting. Find this view and the
+other gold reporting definitions through [the gold dataset index](../stream_processor/gold/README.md).
+An SQL view does not require another Python processing job or another physical copy.
+
+### The exact paths on disk
+
+On the host, the bronze archive is `telemetry-demo/data/telemetry/`, with subfolders
+such as `equipment_type=generator/` and `equipment_type=pump/`. Compose mounts this
+as `/data/telemetry` in the Spark container. Parquet is a file format; bronze is
+the role those files play as original source evidence.
+
+The historical processor watches for new committed files and remembers which it
+has processed in `data/checkpoints/silver/`. It reads existing committed files on
+its first run, then incrementally reads newly added files. It does not reread the
+entire archive each trigger. No Kafka consumer is involved in this file-reading job.
+
+### Kafka consumer versus Spark query
+
+`read_kafka_telemetry.py` builds a read plan; `.writeStream.start()` starts a query.
+Spark's installed JVM Kafka connector creates/reuses actual KafkaConsumer client
+objects for its partition-reading tasks. A consumer is a client object with broker
+connections, not a server, a Python file, or an entire Spark application.
+
+The two Kafka-reading queries each use a generated group ID and separate Spark
+checkpoints. They independently read all three partitions. They do not divide
+messages between archival and fault detection. There is no fixed application-level
+count of two client objects: consumer instances are managed and pooled by Spark.
+Spark's data readers use explicit partition assignment (`assign`); Kafka's normal
+one-partition-per-member rule for group-managed subscriptions should not be used
+to infer Spark task allocation. Processing progress is in Spark checkpoints, not
+Kafka-committed consumer offsets.
+
 ## The organizing philosophy
 
 Organize code by the responsibility it owns. Keep business decisions readable
@@ -41,22 +85,23 @@ telemetry-demo/
   stream_processor/
     main.py                      Composition root: wire dependencies and start queries
     settings.py                  Validated runtime paths, intervals and batch bounds
-    sources.py                   Kafka source construction
+    read_kafka_telemetry.py       Exact point where Kafka read plans are defined
     schemas.py                   Spark's best-effort wire parser
     supervision.py               Query failures, progress and heartbeat
     bronze/
-      archive.py                 Preserve original bytes plus source coordinates
+      archive_raw_telemetry.py   Kafka input -> original bytes in Parquet
     silver/
       validation.py              Pure event/rejection conversion and fingerprinting
-      postgres.py                Detail, deduplication, quarantine and latest state
-      stream.py                  Read bronze; commit silver and gold per micro-batch
+      save_validated_telemetry.py PostgreSQL writes for accepted readings and input outcomes
+      process_archived_telemetry.py Parquet input -> silver readings and gold minutes
     gold/
-      minute_summaries.py         Pure accumulation and incremental SQL persistence
+      minute_summaries.py         Calculate and save minute sensor statistics
+      README.md                   Find gold incident/status/quality SQL views
     detection/
       lifecycle.py               Pure fault transition decisions
       state.py                   Spark's checkpointed-state adapter
-      postgres.py                Incident persistence and immutable transitions
-      stream.py                  Start the operational detection query
+      save_fault_incidents.py    PostgreSQL writes for incidents and transition history
+      detect_faults.py           Kafka input -> live fault detection
     inspect_archive.py           Read-only bronze inspection CLI
   database/
     init.sql                     Original equipment/incident schema
@@ -76,8 +121,10 @@ telemetry-demo/
 ```
 
 `main.py` should remain a map of the application. It should not acquire SQL,
-threshold logic, payload cleanup, or reporting calculations. A `stream.py` owns
-Spark wiring; a `postgres.py` owns persistence for its feature. Functions are named
+threshold logic, payload cleanup, or reporting calculations. Job filenames identify
+their purpose: `detect_faults.py` and `process_archived_telemetry.py`. Persistence
+filenames identify what they save: `save_fault_incidents.py` and
+`save_validated_telemetry.py`. Functions are named
 with verbs (`validate_archived_message`, `save_latest_equipment`,
 `add_event_to_minutes`); datasets use nouns describing their grain. Avoid generic
 `manager`, `helper`, `utils`, and deep inheritance hierarchies.
@@ -180,6 +227,37 @@ fresh telemetry, not healthy equipment. The default stale interval is 120 second
 allowing ordinary 30-second archive and 10-second curation triggers. This is a
 current-state view, not a persisted offline incident/history or a diagnosis that a
 machine is powered off.
+
+## Shared contract and intentional policy differences
+
+Validation means checking whether a message is usable telemetry: registered
+identity, matching Kafka key/type, UTC time, expected sensors and finite numeric
+values within physical bounds. It does not mean the machine is healthy. Both
+paths call the same `common/telemetry.py::validate_event` contract. For example,
+95 C is an accepted reading that can also qualify for an overheating incident.
+The state adapter performs this validation before applying any fault rule.
+
+| Situation | Live fault detection | Historical silver/gold |
+|---|---|---|
+| Invalid message | Skip detection and log source coordinates | Preserve bronze bytes; record structured quarantine reason |
+| Same event delivered again unchanged | Ignore its non-newer timestamp; database offset guards make output replay safe | Record a duplicate delivery, without another accepted event or minute contribution |
+| Valid late event | Ignore non-newer event time; do not revise live decisions | Retain it and update its original minute; do not replace newer latest readings |
+| Same UUID with changed content | No global UUID-conflict registry in the live detector; timestamp policy still applies | Quarantine the conflicting delivery |
+| Replay of already committed work | Checkpoint state plus incident source-offset guards | Source-location and event-UUID guards prevent duplicate detail/statistics |
+| Historical archive backfill | Not an input to this job | Only analytical detail/statistics are written; no operational incident or external action is generated |
+
+The UUID-conflict row is a documented remaining boundary, not a claim that both
+paths always accept identical event histories. A shared durable validated stream
+would be an option if stronger cross-path identity semantics become a requirement.
+It is not added for this naming/clarity change.
+
+Both paths receive the same configuration version at startup. Incident evidence
+includes event UUID, source topic/partition/offset, rule ID and configuration version.
+`processing_configurations` holds the corresponding fleet/rule document. Versioned
+detector state refuses a changed fleet/rule document until explicitly migrated.
+Sampling-interval changes also require a reviewed state migration; they are not
+covered by the fleet/rule hash. Records older than the first versioned checkpoint
+cannot prove their previous configuration.
 
 ## Operational history and provenance
 

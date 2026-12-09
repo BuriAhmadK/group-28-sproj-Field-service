@@ -174,7 +174,7 @@ services:
       timeout: 5s
       retries: 6
   spark:
-    image: group28-telemetry-spark:1.2.0
+    image: group28-telemetry-spark:1.2.1
     build:
       context: .
       dockerfile: stream_processor/Dockerfile

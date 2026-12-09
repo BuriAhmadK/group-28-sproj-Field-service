@@ -1,4 +1,8 @@
-"""Composition root: configure dependencies, start queries, supervise shutdown."""
+"""Start the raw archive, live detector, and archived-telemetry processor.
+
+The archive and detector read Kafka independently. The historical processor reads
+the archive's Parquet files, then saves silver readings and gold minute summaries.
+"""
 import logging
 import os
 from pathlib import Path
@@ -8,10 +12,10 @@ from pyspark.sql import SparkSession
 from common.config import fleet, rules, simulation, logging_setup
 from database.initialize import initialize_database
 from stream_processor.settings import PipelineSettings
-from stream_processor.sources import read_kafka_telemetry
-from stream_processor.bronze.archive import start_archive_query
-from stream_processor.silver.stream import start_curated_query
-from stream_processor.detection.stream import start_detection_query
+from stream_processor.read_kafka_telemetry import read_kafka_telemetry
+from stream_processor.bronze.archive_raw_telemetry import start_raw_telemetry_archive
+from stream_processor.silver.process_archived_telemetry import start_archived_telemetry_processing
+from stream_processor.detection.detect_faults import start_fault_detection
 from stream_processor.supervision import supervise_queries
 
 log = logging.getLogger(__name__)
@@ -30,10 +34,16 @@ def main():
     Path(settings.bronze_path).mkdir(parents=True, exist_ok=True)
     queries = []
     try:
-        queries.append(start_archive_query(read_kafka_telemetry(spark, settings), settings))
-        queries.append(start_detection_query(read_kafka_telemetry(spark, settings), settings,
-                                             equipment, detection, configuration_version))
-        queries.append(start_curated_query(spark, settings, equipment, detection, configuration_version))
+        # Each source is a separate read plan, not a single KafkaConsumer object.
+        # Starting the queries lets Spark manage their partition-reading clients.
+        archive_kafka_source = read_kafka_telemetry(spark, settings)
+        detection_kafka_source = read_kafka_telemetry(spark, settings)
+
+        queries.append(start_raw_telemetry_archive(archive_kafka_source, settings))
+        queries.append(start_fault_detection(
+            detection_kafka_source, settings, equipment, detection, configuration_version))
+        queries.append(start_archived_telemetry_processing(
+            spark, settings, equipment, detection, configuration_version))
         log.info('Queries started configuration_version=%s', configuration_version)
         supervise_queries(queries)
     finally:

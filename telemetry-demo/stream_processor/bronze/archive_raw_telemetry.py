@@ -28,7 +28,7 @@ def project_archive_records(source):
         F.to_timestamp('parsed.timestamp').alias('event_timestamp'))
 
 
-def start_archive_query(source, settings):
+def start_raw_telemetry_archive(source, settings):
     return (project_archive_records(source).writeStream.queryName('telemetry_archive')
             .format('parquet').outputMode('append').option('compression', 'snappy')
             .option('path', settings.bronze_path)
