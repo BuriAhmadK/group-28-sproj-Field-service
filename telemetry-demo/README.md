@@ -1,6 +1,6 @@
 # Group 28 Sproj Field Service — Telemetry Demo
 
-A local industrial telemetry pipeline for the initial SProj engineering deliverable. Thirty stateful synthetic machines publish into Kafka; two independent Spark Structured Streaming queries archive raw messages and maintain deterministic fault incidents in PostgreSQL. No web server, dashboard, cloud resources, or maintenance workflows are included. All ranges, codes and limits are invented demonstration values, not industrial safety guidance.
+A local industrial telemetry pipeline for the initial SProj engineering deliverable. Thirty stateful synthetic machines publish into Kafka; three Spark Structured Streaming queries preserve bronze raw messages, build silver validated detail and gold reporting data, and maintain operational fault incidents. No web server, dashboard, cloud resources, or maintenance workflows are included. All ranges, codes and limits are invented demonstration values, not industrial safety guidance.
 
 ```mermaid
 flowchart TD
@@ -11,10 +11,36 @@ flowchart TD
   I[One-shot topic provisioning] --> K
   K --> A[Spark query: telemetry_archive]
   K --> D[Spark query: fault_detection]
-  A --> P[Append-only raw Parquet]
+  A --> P[Bronze: append-only raw Parquet]
+  P --> V[Silver query: validate and deduplicate]
+  V --> SD[PostgreSQL silver: events, numeric readings, quarantine, latest state]
+  SD --> GD[PostgreSQL gold: minute statistics and reporting views]
   D --> ST[Checkpointed per-equipment state]
-  ST --> DB[PostgreSQL: equipment + equipment_faults]
+  ST --> DB[PostgreSQL: equipment, incidents and transition history]
+  DB --> GD
 ```
+
+## Start with the architecture
+
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the code structure, naming
+philosophy, data contracts, storage decisions, replay guarantees and extension
+points. `stream_processor/main.py` starts three ongoing jobs:
+
+- `bronze/archive_raw_telemetry.py`: Kafka → original Parquet files.
+- `detection/detect_faults.py`: an independent Kafka read → live fault incidents.
+- `silver/process_archived_telemetry.py`: new Parquet files → validated readings
+  and gold minute summaries. This job does not read Kafka or generate incidents.
+
+`read_kafka_telemetry.py` is where Kafka sources are defined. `save_validated_telemetry.py`
+and `save_fault_incidents.py` contain their respective PostgreSQL writes.
+`gold/minute_summaries.py` keeps its existing name; the [gold dataset index](stream_processor/gold/README.md)
+points to incident and other reporting views implemented in SQL. PostgreSQL schema changes
+live in ordered, checksummed `database/migrations/` files.
+
+Gold includes incident facts, daily fault counts, current fleet status and data
+quality, as well as persisted minute statistics. Example queries are in
+[database/report_examples.sql](database/report_examples.sql). Jira and Power BI
+connections are future integration boundaries; this change supplies their data.
 
 ## Prerequisites and startup
 
@@ -28,7 +54,7 @@ docker compose ps
 docker compose logs -f simulator spark
 ```
 
-The first build installs Python packages and resolves Spark connector JARs. Kafka readiness is checked with its actual topic CLI, PostgreSQL with pg_isready, simulator with its refreshed control status, and Spark via a refreshed heartbeat emitted only while both queries are active. Controller health checks inspect the metadata quorum. This branch starts from fresh demo state after replacing the old single-node deployment; old checkpoints must not be attached to a newly initialized Kafka cluster. After all three brokers are healthy, the finite `kafka-init` job provisions and validates the topic. It exits successfully before simulator/Spark startup. The simulator validates the topic before it reports healthy. Spark registers the configured fleet before starting its queries. Kafka may buffer telemetry while Spark starts. Application retries supplement Compose ordering.
+The first build installs Python packages and resolves Spark connector JARs. Kafka readiness is checked with its actual topic CLI, PostgreSQL with pg_isready, simulator with its refreshed control status, and Spark via a refreshed heartbeat emitted only while all three queries are active. Controller health checks inspect the metadata quorum. This branch starts from fresh demo state after replacing the old single-node deployment; old checkpoints must not be attached to a newly initialized Kafka cluster. After all three brokers are healthy, the finite `kafka-init` job provisions and validates the topic. It exits successfully before simulator/Spark startup. The simulator validates the topic before it reports healthy. Spark applies pending SQL migrations and registers the fleet/configuration before starting its queries. Existing database volumes are upgraded without an automatic reset. Kafka may buffer telemetry while Spark starts. Application retries supplement Compose ordering.
 
 Nine long-running services share Compose's default network: `controller-1` through `controller-3`, `broker-1` through `broker-3`, simulator, Spark and PostgreSQL. A tenth service, `kafka-init`, is a finite initialization job and normally shows `Exited (0)` in `docker compose ps -a`. It reuses the simulator image; only the simulator service builds that image. Clients bootstrap through `broker-1:9092,broker-2:9092,broker-3:9092` and connect to `postgres:5432`; no host Kafka/PostgreSQL ports are published. The optional Spark UI is bound only to [localhost:4040](http://localhost:4040). Spark uses `local[4]`, a 2 GB driver and three shuffle partitions. Set these and the source batch bound in `.env` for smaller machines.
 
@@ -81,7 +107,7 @@ The application topic retains delete cleanup and seven-day retention. Automatic 
 
 Each machine awaits delivery before generating its next event. A shared bounded producer queue and at most one pending payload per machine prevent unbounded buffering. Failed deliveries retry identical payloads and UUIDs; callbacks are polled and shutdown flush reports undelivered messages. An abrupt crash can lose unpublished data; there is no durable outbox. Application retries after ambiguous delivery can still create logical duplicate Kafka records.
 
-Spark reads Kafka directly using its native connector, earliest on first startup and checkpoint offsets thereafter, failOnDataLoss=true. There are no manual offset commits or forced consumer group IDs. The archive query uses a native append Parquet sink (Snappy, default 30-second trigger). The detection query parses an explicit Spark schema then strictly validates original JSON in grouped worker processing, protecting against Spark's coercion of strings to numbers. Rejections are logged with partition/offset and remain in the archive.
+Spark reads Kafka directly using its native connector, earliest on first startup and checkpoint offsets thereafter, failOnDataLoss=true. There are no manual offset commits or forced consumer group IDs. The bronze archive query uses a native append Parquet sink (Snappy, default 30-second trigger). A third query reads committed archive files (default 10-second trigger, 12 files/batch) to validate/deduplicate silver events, persist numeric sensor readings, quarantine rejections and increment gold minute statistics in one database transaction. Its initial run backfills the existing bronze archive. Detailed semantics are in docs/ARCHITECTURE.md. The detection query parses an explicit Spark schema then strictly validates original JSON in grouped worker processing, protecting against Spark's coercion of strings to numbers. Rejections are logged with partition/offset and remain in the archive.
 
 The detector uses applyInPandasWithState, keyed by equipment identity, with checkpointed JSON state. It collects Arrow chunks for each bounded micro-batch equipment group, sorts by Kafka partition/offset, then ignores non-newer event timestamps. Each rule maintains pending abnormal start, active incident ID and consecutive recovery count. Default maximum observation gap is twice the sampling interval: a gap resets pending abnormality/recovery, never resolves an active fault. Duration uses observed event time, not wall-clock processing time; checkpointed backlog can satisfy it after a restart.
 
@@ -121,7 +147,7 @@ Terraform can later take over topic ownership by importing existing topics and r
 
 One OPEN incident per equipment/fault type; distinct faults can coexist. First qualifying event opens a deterministic UUID5 from equipment/type/triggering UUID. Further abnormal events advance last_seen_at and evidence without changing detected_at. Three consecutive non-abnormal readings resolve an incident. A later recurrence gets a new incident ID. Telemetry recovery is not proof of maintenance or physical repair.
 
-Evidence stores event UUID, sensor/value/unit/operator/threshold or error code, Kafka topic/partition/offset, and sustained start/duration/required duration. PostgreSQL has only two application tables:
+Evidence stores event UUID, sensor/value/unit/operator/threshold or error code, Kafka topic/partition/offset, and sustained start/duration/required duration. The original operational tables remain compatible:
 
 - `equipment`: primary-key equipment_id, constrained equipment_type, equipment_name, created_at. Idempotently seeded from the fleet.
 - `equipment_faults`: UUID primary key, equipment FK, fault_type, constrained detection_method/severity/status, detected_at, last_seen_at, resolved_at, JSONB evidence, source_partition, last_source_offset. Lifecycle checks and a partial unique index enforce consistency; equipment and status/time indexes support inspection. Full DDL: `database/init.sql`.
@@ -170,6 +196,20 @@ FROM equipment_faults ORDER BY detected_at DESC;
 
 Archive columns: kafka_topic, kafka_partition, kafka_offset, kafka_timestamp, binary kafka_key, original binary raw_payload, archived_at, best-effort equipment_id/type and event_timestamp. Files live under `data/telemetry/equipment_type={generator,pump,compressor,unknown}`; `_spark_metadata` is preserved alongside them. Unparseable/unsupported types use unknown. Inspect with Spark's file metadata so only committed files are read. The malformed inspection option identifies invalid JSON envelopes; all semantic validation rejections remain inspectable through original payloads and detector logs.
 
+## Silver and gold inspection
+
+```bash
+docker compose exec -T postgres psql -U telemetry -d telemetry_db -f /dev/stdin < database/report_examples.sql
+# Real database tests; fixtures roll back and leave no test rows.
+docker compose exec -e RUN_DATABASE_TESTS=1 spark python -m pytest tests/integration/test_postgres.py tests/integration/test_layer_storage.py -q
+```
+
+Use `-T` with `docker compose exec` when piping input on systems that require it.
+Defaults shown; use your configured database credentials. The gold fleet view's
+default freshness threshold is 120 seconds, allowing normal archive/curation delay.
+It distinguishes fresh telemetry from an equipment-health judgement. The view
+changes to STALE as time passes even when no new telemetry arrives.
+
 ## Reproducible demonstration and tests
 
 Start normally, check `docker compose ps`, observe normal publication summaries and run `scripts/verify.sh`. Allow up to a minute for the first archive output. Inject cooling_fault on GEN-001 and excessive_vibration on PUMP-001; observe ERROR_CODE and THRESHOLD incidents. Inject low_discharge_pressure on COMP-001 and observe no immediate sustained incident, then one after at least sixty observed abnormal seconds. Inject temporary_low_oil_pressure on GEN-002 and confirm no sustained incident. Leave faults active and compare last_seen_at over successive queries; the incident count stays one. Clear each scenario and wait for three healthy readings after sensors recover. Reinject a resolved fault and observe a separate retained incident. Restart Spark while another sustained sequence is pending; the sequence must survive and consume backlog. Compare PostgreSQL evidence against the separate JSONL ground truth.
@@ -189,7 +229,7 @@ RUN_INTEGRATION=1 .venv/bin/python -m pytest tests/integration/test_deployment.p
 docker compose exec -e RUN_DATABASE_TESTS=1 spark python -m pytest tests/integration/test_postgres.py -v
 ```
 
-The full integration test requires several minutes. It checks all partitions and keyed routing, both queries, normal flow, faults, evidence, deduplication, recurrence, temporary conditions, malformed archival, pending state across a Spark restart, container recreation with persistent storage, and PostgreSQL outage/replay. It uses bounded polling. Run it on a fresh idle demo; intentionally injected faults from another terminal invalidate its normal-flow assumptions. The cluster tests additionally inspect replica placement, stop the active controller to verify election, stop a partition leader to verify leader failover and the ISR write pause, then restore it and verify acknowledged delivery. Run failure tests serially. Unit tests exercise topic configuration consistency and all nine rules, validation, deterministic IDs, state serialization, stale/duplicate timestamps, gaps, isolated machines, ground truth and healthy telemetry.
+The full integration test requires several minutes. It checks all partitions and keyed routing, all three queries, normal flow, faults, evidence, deduplication, recurrence, temporary conditions, malformed archival, pending state across a Spark restart, container recreation with persistent storage, and PostgreSQL outage/replay. It uses bounded polling. Run it on a fresh idle demo; intentionally injected faults from another terminal invalidate its normal-flow assumptions. The cluster tests additionally inspect replica placement, stop the active controller to verify election, stop a partition leader to verify leader failover and the ISR write pause, then restore it and verify acknowledged delivery. Run failure tests serially. Unit tests exercise topic configuration consistency and all nine rules, validation, deterministic IDs, state serialization, stale/duplicate timestamps, gaps, isolated machines, ground truth and healthy telemetry.
 
 ## Persistence, recovery and shutdown
 
@@ -199,7 +239,7 @@ The full integration test requires several minutes. It checks all partitions and
 | Controller metadata | named volumes controller_1_data through controller_3_data at /var/lib/kafka/data |
 | PostgreSQL | named volume postgres_data at /var/lib/postgresql/data |
 | Parquet archive | ./data/telemetry → /data/telemetry |
-| Independent checkpoints | ./data/checkpoints → /checkpoints (archive/, detection/) |
+| Independent checkpoints | ./data/checkpoints → /checkpoints (archive/, detection/, silver/) |
 | Ground truth / control queue | ./data/ground_truth and ./data/control |
 
 If changing an in-container storage path, update its Compose mount as well. Bind directories are created by Compose and must be writable. Linux deployments may need ownership adjustments; the initial local demo images use root for application writes. Mount configuration read-only. Checkpoints and _spark_metadata must travel with the archive. Ordinary startup/shutdown never deletes data.
@@ -220,8 +260,8 @@ Do not delete checkpoints to "fix" an ordinary restart. Changes to state schema,
 
 ## Limits and future mapping
 
-Kafka now demonstrates replicated storage and controller quorum recovery across processes. Local Spark and PostgreSQL remain single processes; all services still share one physical host. Both queries share an application process: failure/restart can interrupt both even though their source progress, sinks and checkpoints are independent. No late-event reconciliation, missing-device fault detection, producer outbox, file compaction, production auth/TLS or full observability platform is provided. Checkpointed state grows with registered machines, not total events; no idle state timeout is used because absence cannot resolve a fault. Historical statistics can be queried on demand; no telemetry or aggregates are duplicated into PostgreSQL.
+Kafka now demonstrates replicated storage and controller quorum recovery across processes. Local Spark and PostgreSQL remain single processes; all services still share one physical host. All three queries share an application process: failure/restart can interrupt them even though their source progress, sinks and checkpoints are independent. Silver retains late valid events and updates historical minute statistics; the live detector still ignores non-newer timestamps. The gold fleet view evaluates LIVE/STALE/NO_DATA at query time, but does not create offline incidents. No retrospective incident correction, producer outbox, file compaction, production auth/TLS or full observability platform is provided. Checkpointed state grows with registered machines, not total events; no idle state timeout is used because absence cannot resolve a fault. Validated telemetry and minute statistics are now stored in PostgreSQL; raw bytes remain in bronze Parquet. SQL reporting views are evaluated on demand. The single-driver writer and unpartitioned detail tables target the demo rate, not unlimited industrial history. See architecture guidance for retention and scale-out boundaries.
 
-The component boundaries allow future simulator→real devices/Container Apps, Kafka→Event Hubs Kafka endpoint, Spark→Databricks, PostgreSQL→Azure Database for PostgreSQL and Parquet/checkpoints→ADLS Gen2. Such migration still requires authentication, network, storage and deployment work. This deliverable ends at fault persistence; Jira, Power BI, ML, work orders and technician dispatch remain outside scope.
+The component boundaries allow future simulator→real devices/Container Apps, Kafka→Event Hubs Kafka endpoint, Spark→Databricks, PostgreSQL→Azure Database for PostgreSQL and Parquet/checkpoints→ADLS Gen2. Such migration still requires authentication, network, storage and deployment work. This deliverable provides telemetry storage, fault persistence and reporting datasets; Jira connectivity, Power BI report authoring, ML, work orders and technician dispatch remain outside scope; gold provides a defined reporting interface for future integration.
 
 See `VERIFICATION.md` for the actual execution results from implementation.

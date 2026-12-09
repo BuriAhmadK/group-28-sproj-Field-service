@@ -1,5 +1,115 @@
 # Implementation and verification
 
+## Processing names and two-path clarity — 9 December 2026
+
+Retained direct Kafka fault detection alongside Kafka-to-Parquet archival and a
+separate Parquet-to-silver/gold historical processor. Renamed the two `stream.py`
+entry points to `detect_faults.py` and `process_archived_telemetry.py`, and their
+`postgres.py` writers to `save_fault_incidents.py` and
+`save_validated_telemetry.py`. Kafka source construction is now explicitly named
+`read_kafka_telemetry.py`; bronze writing is `archive_raw_telemetry.py`.
+`minute_summaries.py`, SQL migrations, rule logic, query IDs and checkpoint paths
+were retained. The Spark image is tagged `1.2.1`.
+
+`main.py` names the two separate Kafka read plans before starting the three jobs.
+Each entry point describes its input/output and purpose. The architecture guide
+now traces the exact source, processing, storage and checkpoint for each job and
+records validation, duplicate, late-event and replay policies. The gold README
+indexes the incident/status/quality SQL views so they are discoverable alongside
+the Python minute-summary calculation. Live UUID-content conflict detection
+remains a documented limitation; this clarity change does not add another topic
+or change detector semantics.
+
+### Executed checks
+
+Testing used a disposable repository copy, temporary bind directories and the
+separate Compose project `group28-telemetry-naming-check`. Original demo runtime
+data and volumes were not used or reset. No other containers were running at the
+start of this task.
+
+| Check | Result |
+|---|---|
+| Host unit suite | 63 passed in 5.08 seconds |
+| Final-image unit and actual PostgreSQL suites | 69 passed in 6.03 seconds: 63 unit plus 6 database tests |
+| Full real Kafka/Spark/PostgreSQL deployment suite | All 4 passed in 214.27 seconds |
+| Compose validation, image build and complete startup | Passed; nine services healthy and topic provisioning exited successfully |
+| Compilation, renamed-import inspection and Git whitespace | Passed |
+
+Six additional unit cases exercise the actual live state adapter and archived
+validation contract: healthy/abnormal acceptance, malformed and invalid readings,
+duplicate timestamps, preserved event/configuration provenance, and late history
+that does not rewrite live incident decisions. Live tests exercise pending
+sustained state across restart, container recreation with persistent state,
+PostgreSQL outage/replay, duplicate/conflicting deliveries, and reconciliation of
+all gold minute statistics against silver detail.
+
+For shutdown, the simulator was stopped first. Kafka end offsets were inspected
+and compared with committed archive/detection checkpoints and silver source-record
+counts. All three partitions were drained: end offsets 3456/2880/2307, totaling
+8,643 input records. Spark was then stopped before the remaining infrastructure.
+The disposable test containers, network, volumes and temporary data were removed;
+the user's original demo data and volumes were retained.
+
+Kafka topology, rule thresholds, data contracts and SQL migration contents were
+unchanged. No new Jira or Power BI connection, deployment isolation or retrospective
+incident correction is claimed.
+
+## Bronze, silver and gold — 8 December 2026
+
+Added a responsibility-based processor structure and an architecture/navigation guide
+in `docs/ARCHITECTURE.md`. Bronze retains the original Parquet path and checkpoint;
+a third streaming query reads committed bronze files into PostgreSQL silver detail,
+source outcomes/quarantine and latest state. Newly accepted events increment gold
+minute statistics in the same transaction. Gold also exposes incident facts, daily
+fault counts, current fleet freshness and daily data-quality views. Operational fault
+detection remains a separate Kafka fast path, now with opening/resolution history
+and configuration provenance. Existing SQL schemas are upgraded through ordered,
+checksummed migrations; historical transition backfills are explicitly identified.
+
+### Executed verification
+
+Testing used a disposable copy of the demo and a separate Compose project,
+`group28-medallion-check`, with dedicated volumes/bind directories and no host
+Spark UI port. Existing `group28-telemetry` volumes and repository runtime data were
+not reset or used for fault injection. The disposable test deployment, volumes and
+temporary data were removed after verification.
+
+| Check | Result |
+|---|---|
+| Compose configuration, image builds, complete deployment | Passed; nine services healthy and provisioning job exited successfully |
+| Final-image unit tests | 57 passed |
+| Actual PostgreSQL tests | 6 passed, including original sink replay/rollback, silver/gold atomicity, deduplication, conflicts, late events, freshness, immutable transitions and migration checks |
+| Upgrade from the original schema | Passed in a separate temporary database; existing resolved incident retained, history marked backfilled |
+| Existing full deployment/recovery suite | 3 passed in 176.20 seconds; sustained state/restart, container recreation with retained data, PostgreSQL outage/replay |
+| New actual Kafka → bronze → silver → gold test | Passed in 29.66 seconds; duplicate/conflicting payloads, checkpoint restart and complete statistics reconciliation |
+| Compilation and Git whitespace checks | Passed |
+
+The final combined in-image unit/database run reported **63 passed in 4.97 seconds**.
+The three existing deployment tests and the new analytics test were executed
+separately. The analytics test's single-statement reconciliation compared every
+gold minute count, sum, minimum, maximum and threshold-breach count against the
+underlying silver detail, without inconsistent snapshots during concurrent writes.
+
+During verification an earlier combined test collection found duplicate module
+basenames; the new files are now named `test_layer_contracts.py` and
+`test_layer_storage.py`, and combined collection passes. The upgrade test also
+required explicitly supplying the configured credential when opening its disposable
+database, since the existing connection's informational DSN omits the password.
+Both test-harness corrections were included before the final passing run.
+
+### Remaining boundaries
+
+No Jira HTTP integration or Power BI report was authored. The change prepares
+reporting contracts and documents future integration ownership. Gold freshness is
+a query-time current-state classification, not an offline incident/history. Late
+silver events revise analytical minutes but do not retrospectively correct live
+fault decisions. Reporting views are computed on demand; only minute statistics
+are materialized. Source detail has no automatic retention or compaction policy,
+and the writer intentionally targets demo throughput on one driver. No host-loss,
+large-scale load, cloud deployment or independent-database-restore guarantee is
+claimed. Kafka failover tests were not repeated because Kafka configuration and
+publishing logic were unchanged.
+
 ## Current branch: multi-node Kafka — 8 December 2026
 
 Implemented on `feature/kafka-multi-node-cluster`, based on the existing SProj repository. The deployment now contains three dedicated Kafka brokers (node IDs 1–3), three dedicated KRaft controllers (101–103), simulator, Spark and PostgreSQL. A finite `kafka-init` service provisions the application topic before the clients start. All Kafka services use the existing pinned native ARM64 `apache/kafka:3.9.1` image. Custom application images are tagged `1.1.0`.

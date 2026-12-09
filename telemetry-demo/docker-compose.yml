@@ -174,7 +174,7 @@ services:
       timeout: 5s
       retries: 6
   spark:
-    image: group28-telemetry-spark:1.1.0
+    image: group28-telemetry-spark:1.2.1
     build:
       context: .
       dockerfile: stream_processor/Dockerfile
@@ -195,6 +195,10 @@ services:
       PARQUET_ARCHIVE_PATH: ${PARQUET_ARCHIVE_PATH:-/data/telemetry}
       ARCHIVE_CHECKPOINT_PATH: ${ARCHIVE_CHECKPOINT_PATH:-/checkpoints/archive}
       DETECTION_CHECKPOINT_PATH: ${DETECTION_CHECKPOINT_PATH:-/checkpoints/detection}
+      SILVER_CHECKPOINT_PATH: ${SILVER_CHECKPOINT_PATH:-/checkpoints/silver}
+      SILVER_TRIGGER_SECONDS: ${SILVER_TRIGGER_SECONDS:-10}
+      SILVER_MAX_FILES_PER_TRIGGER: ${SILVER_MAX_FILES_PER_TRIGGER:-12}
+      EQUIPMENT_STALE_AFTER_SECONDS: ${EQUIPMENT_STALE_AFTER_SECONDS:-120}
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-10000}
     depends_on:
       postgres:
@@ -215,7 +219,7 @@ services:
       - python
       - -c
       - import json,time; from pathlib import Path; s=json.loads(Path('/tmp/spark-status.json').read_text());
-        assert time.time()-s['updated_at']<30 and len(s['queries'])==2
+        assert time.time()-s['updated_at']<30 and set(s['queries'])=={'telemetry_archive','fault_detection','telemetry_curated'}
       interval: 15s
       timeout: 5s
       retries: 12

@@ -5,11 +5,16 @@ from common.telemetry import validate_event
 from stream_processor.detection.lifecycle import evaluate
 
 
-def state_function(fleet, rules, max_gap):
+def make_fault_state_function(fleet, rules, max_gap, configuration_version=None):
     def process(key, frames, state):
         from common.config import logging_setup
         logging_setup()
         snapshot = json.loads(state.get[0]) if state.exists else {}
+        previous_version = snapshot.get('configuration_version')
+        if previous_version and previous_version != configuration_version:
+            raise ValueError('Detector configuration changed; explicit state migration required')
+        if configuration_version:
+            snapshot['configuration_version'] = configuration_version
         # Arrow may split a group across frames; sorting each frame alone would be incorrect.
         rows = pd.concat(list(frames), ignore_index=True).sort_values(['partition', 'offset'])
         output, rejected = [], 0
@@ -23,6 +28,9 @@ def state_function(fleet, rules, max_gap):
             metadata = dict(kafka_topic=row.topic, kafka_partition=int(row.partition), kafka_offset=int(row.offset))
             for lifecycle in evaluate(event, snapshot, rules, metadata, max_gap):
                 evidence = lifecycle['evidence']
+                if configuration_version:
+                    evidence['configuration_version'] = configuration_version
+                    evidence['rule_id'] = f'{event.equipment_type}:{lifecycle["fault_type"]}'
                 if evidence.get('sensor'):
                     evidence['unit'] = fleet.types[event.equipment_type].sensors[evidence['sensor']].unit
                 output.append({'payload': json.dumps(lifecycle)})
