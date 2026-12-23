@@ -108,9 +108,18 @@ telemetry-demo/
     connection.py                Shared PostgreSQL connection configuration
     initialize.py                Migrate, register fleet and processing configuration
     migrate.py                   Ordered SQL migration runner with checksum protection
+    jira_outbox.py               Attach new live incidents to maintenance and queue creation
     migrations/
       001_silver_and_incident_history.sql
       002_gold_reporting.sql
+      003_jira_maintenance.sql
+  integrations/jira/             Independent Docker worker for Jira Cloud maintenance
+    main.py                      Worker loop and operator reconciliation commands
+    jira_client.py               Authenticated REST API calls
+    create_fault_tickets.py      Outbox delivery and stable correlation labels
+    sync_ticket_status.py        Poll technician workflow status
+    ticket_repository.py         Persist queue state and Jira snapshots
+    settings.py                  Runtime connection and polling configuration
   config/                        Domain configuration, not executable orchestration
   simulator/                     Synthetic device behavior and manual scenario controls
   infrastructure/                Kafka topic ownership and cluster inspection
@@ -309,11 +318,43 @@ new validation/rules requires an explicit coordinated rebuild of silver outcomes
 detail, latest state and minute summaries, without changing operational incidents.
 No destructive rebuild is performed automatically.
 
+## Jira maintenance integration
+
+The detector remains the owner of sensor incident state. In its existing database
+transaction, a newly opened, eligible incident attaches to one outstanding
+maintenance job for `(equipment_id, fault_type)` or creates a job and a row in
+`jira_ticket_outbox`. An activation timestamp excludes older Kafka events on the
+first enabled deployment. The archive/silver processor does not use this queue.
+
+`jira_maintenance_tickets` stores a stable maintenance UUID (the first incident's
+ID), the Jira issue ID/key and the most recently observed technician status.
+`jira_incident_links` relates any number of recurring sensor incidents to the
+same job. A database uniqueness constraint protects active job identity. The
+detector and status synchronizer lock the same equipment row for short local
+transactions so an observed completion and a recurrence cannot race silently.
+The detector creates new maintenance only after the previous job is complete
+according to the latest Jira snapshot; a recurrence during the polling interval
+can remain associated with the earlier job. Sensor recovery alone never releases
+the outstanding maintenance slot.
+
+The worker runs independently from Spark and uses committed outbox rows. It
+records SENDING before posting, reconciles ambiguous or interrupted submissions
+through a stable Jira label, and preserves ambiguous requests for review rather
+than blindly duplicating a potentially successful create. The local queue and
+Jira are separate systems, so this does not promise distributed exactly-once
+creation. Status polling uses the immutable Jira issue ID; gold exposes both
+incident-grain and maintenance-grain views. Technicians interact with Jira
+directly; Power BI can later read PostgreSQL without making Jira API calls.
+
+Only the worker receives Jira credentials. It has no dependency on Spark health
+or Kafka availability, and HTTP calls occur outside database transactions. A
+future Azure Service Bus relay can deliver the outbox work to a queue consumer
+without changing the incident/maintenance identity or transactional boundary.
+
 ## Where future features belong
 
-- Jira: a separate `integrations/jira/` boundary, with a transactional outbox owned
-  by the incident write transaction. Never put HTTP ticket creation inside Spark's
-  state function. No integration placeholders or ticket fields are added yet.
+- Jira extensions belong in `integrations/jira/`; preserve the transactional outbox
+  and keep external HTTP calls out of Spark's detector and incident transaction.
 - Power BI: read the named `gold` datasets using a restricted reporting identity.
   It should not parse raw bytes or own fault detection.
 - New report: define its grain and meaning first; add a gold view or explicitly

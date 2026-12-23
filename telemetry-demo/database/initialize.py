@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 from common.provenance import processing_configuration
 from database.connection import connect
 from database.migrate import apply_migrations
+from database.jira_outbox import activate_ticketing, jira_enabled
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +19,8 @@ def initialize_database(equipment, detection, stale_after_seconds):
         try:
             with connect() as connection:
                 apply_migrations(connection)
+                if jira_enabled():
+                    activate_ticketing(connection)
                 for identity, metadata in equipment.registry().items():
                     connection.execute('''INSERT INTO equipment
                         (equipment_id,equipment_type,equipment_name) VALUES (%s,%s,%s)
