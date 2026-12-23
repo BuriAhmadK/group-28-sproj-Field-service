@@ -11,6 +11,8 @@ minute statistics and this index to the reporting definitions implemented in SQL
 | `gold.daily_fault_summary` | [002_gold_reporting.sql](../../database/migrations/002_gold_reporting.sql) | View of daily incident cohorts and their current status |
 | `gold.equipment_status` | [002_gold_reporting.sql](../../database/migrations/002_gold_reporting.sql) | View of current telemetry freshness and open fault counts |
 | `gold.daily_data_quality` | [002_gold_reporting.sql](../../database/migrations/002_gold_reporting.sql) | View of accepted, duplicate and rejected source deliveries per day |
+| `gold.fault_maintenance` | [003_jira_maintenance.sql](../../database/migrations/003_jira_maintenance.sql) | One row per sensor incident, including optional associated Jira status and delivery state |
+| `gold.maintenance_tickets` | [003_jira_maintenance.sql](../../database/migrations/003_jira_maintenance.sql) | One row per maintenance job, including its Jira status, linked incident count and active sensor count |
 
 ## How an incident reaches gold
 
@@ -27,6 +29,13 @@ Views query the existing operational records; there is no second incident writer
 or copied incident lifecycle to synchronize. The live detector does not wait for
 bronze archival or gold minute summaries. Incident duration measures telemetry
 recovery, not verified repair time.
+
+When Jira is enabled, the detector also queues maintenance in the incident
+transaction. The separate Jira worker writes technician status snapshots.
+Recurring sensor incidents can share a Jira ticket. Use `gold.maintenance_tickets`
+to count maintenance jobs and `gold.fault_maintenance` to count sensor incidents
+and compare their lifecycles. Both views are suitable for future Power BI reports;
+no separate Jira connection is required for them.
 
 ## How minute statistics reach gold
 

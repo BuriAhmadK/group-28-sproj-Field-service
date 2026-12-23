@@ -7,11 +7,12 @@ import json
 import logging
 from psycopg.types.json import Jsonb
 from database.connection import connect
+from database.jira_outbox import enqueue_jira_ticket, ticketing_enabled_at
 
 log = logging.getLogger(__name__)
 
 
-def save_fault_event(connection, event):
+def save_fault_event(connection, event, jira_enabled_at=None):
     """Replay guard precedes INSERT so replayed old OPENs cannot conflict with a newer OPEN."""
     event = dict(event)
     existing = connection.execute('SELECT source_partition,last_source_offset,status FROM equipment_faults WHERE fault_id=%s FOR UPDATE', (event['fault_id'],)).fetchone()
@@ -32,6 +33,7 @@ def save_fault_event(connection, event):
     if not existing:
         save_fault_transition(connection, event, 'OPENED', event['detected_at'],
                               backfilled=event['status'] == 'RESOLVED')
+        enqueue_jira_ticket(connection, event, jira_enabled_at)
     if event['status'] == 'RESOLVED':
         save_fault_transition(connection, event, 'RESOLVED', event['resolved_at'])
     return True
@@ -50,12 +52,13 @@ def write_fault_batch(frame, batch_id):
     count = 0
     try:
         with connect() as connection:
+            jira_enabled_at = ticketing_enabled_at(connection)
             from pyspark.sql import functions as F
             ordered = frame.orderBy(F.get_json_object('payload', '$.source_partition').cast('int'),
                                     F.get_json_object('payload', '$.last_source_offset').cast('long'))
             for row in ordered.collect():
                 event = json.loads(row.payload)
-                count += int(save_fault_event(connection, event))
+                count += int(save_fault_event(connection, event, jira_enabled_at))
                 log.debug('Fault lifecycle %s %s', event['fault_id'], event['status'])
         log.info('Committed detection batch=%s lifecycle_writes=%s', batch_id, count)
     except Exception:

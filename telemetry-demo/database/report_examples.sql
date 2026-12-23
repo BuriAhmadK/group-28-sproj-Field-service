@@ -22,6 +22,12 @@ SELECT fault_id,equipment_id,fault_type,severity,status,detected_at,
 FROM gold.fault_incidents ORDER BY detected_at DESC LIMIT 10;
 SELECT * FROM gold.daily_fault_summary ORDER BY detected_date DESC;
 
+-- Maintenance status snapshots and sensor incident state are separate.
+SELECT equipment_id,fault_type,status,jira_issue_key,jira_status,ticket_delivery_state
+FROM gold.fault_maintenance ORDER BY detected_at DESC LIMIT 10;
+SELECT equipment_id,fault_type,jira_issue_key,jira_status,incident_count,open_sensor_incident_count
+FROM gold.maintenance_tickets ORDER BY created_at DESC LIMIT 10;
+
 -- Data quality: deliveries, not individual sensor readings.
 SELECT * FROM gold.daily_data_quality ORDER BY received_date DESC;
 SELECT received_at,kafka_topic,kafka_partition,kafka_offset,reason_code,reason_detail

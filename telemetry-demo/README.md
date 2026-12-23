@@ -1,6 +1,6 @@
 # Group 28 Sproj Field Service — Telemetry Demo
 
-A local industrial telemetry pipeline for the initial SProj engineering deliverable. Thirty stateful synthetic machines publish into Kafka; three Spark Structured Streaming queries preserve bronze raw messages, build silver validated detail and gold reporting data, and maintain operational fault incidents. No web server, dashboard, cloud resources, or maintenance workflows are included. All ranges, codes and limits are invented demonstration values, not industrial safety guidance.
+A local industrial telemetry pipeline for the initial SProj engineering deliverable. Thirty stateful synthetic machines publish into Kafka; three Spark Structured Streaming queries preserve bronze raw messages, build silver validated detail and gold reporting data, and maintain operational fault incidents. An optional local Python worker creates and tracks maintenance tickets in Jira Cloud. All ranges, codes and limits are invented demonstration values, not industrial safety guidance.
 
 ```mermaid
 flowchart TD
@@ -17,6 +17,11 @@ flowchart TD
   SD --> GD[PostgreSQL gold: minute statistics and reporting views]
   D --> ST[Checkpointed per-equipment state]
   ST --> DB[PostgreSQL: equipment, incidents and transition history]
+  DB -->|same transaction| O[PostgreSQL: Jira outbox and incident links]
+  O --> W[Jira worker]
+  W <-->|HTTPS REST API| J[Jira Cloud: technician workflow]
+  W --> M[PostgreSQL: Jira ticket status]
+  M --> GD
   DB --> GD
 ```
 
@@ -39,15 +44,15 @@ live in ordered, checksummed `database/migrations/` files.
 
 Gold includes incident facts, daily fault counts, current fleet status and data
 quality, as well as persisted minute statistics. Example queries are in
-[database/report_examples.sql](database/report_examples.sql). Jira and Power BI
-connections are future integration boundaries; this change supplies their data.
+[database/report_examples.sql](database/report_examples.sql). Jira status is available
+in the gold maintenance views; Power BI is a future consumer of those datasets.
 
 ## Prerequisites and startup
 
 Docker Desktop with Compose v2, internet access for the first build, and roughly 8 GB available Docker memory. The target is an Apple Silicon Mac with 16 GB RAM. No host Python or Java is required to run the demo. From the repository root, first run `cd telemetry-demo`. Run the following commands from that demo directory:
 
 ```bash
-cp .env.example .env                 # optional; Compose has matching defaults
+test -f .env || cp .env.example .env # optional; preserve existing credentials
 # Inspect/edit local demo settings before starting.
 docker compose up --build -d
 docker compose ps
@@ -56,7 +61,7 @@ docker compose logs -f simulator spark
 
 The first build installs Python packages and resolves Spark connector JARs. Kafka readiness is checked with its actual topic CLI, PostgreSQL with pg_isready, simulator with its refreshed control status, and Spark via a refreshed heartbeat emitted only while all three queries are active. Controller health checks inspect the metadata quorum. This branch starts from fresh demo state after replacing the old single-node deployment; old checkpoints must not be attached to a newly initialized Kafka cluster. After all three brokers are healthy, the finite `kafka-init` job provisions and validates the topic. It exits successfully before simulator/Spark startup. The simulator validates the topic before it reports healthy. Spark applies pending SQL migrations and registers the fleet/configuration before starting its queries. Existing database volumes are upgraded without an automatic reset. Kafka may buffer telemetry while Spark starts. Application retries supplement Compose ordering.
 
-Nine long-running services share Compose's default network: `controller-1` through `controller-3`, `broker-1` through `broker-3`, simulator, Spark and PostgreSQL. A tenth service, `kafka-init`, is a finite initialization job and normally shows `Exited (0)` in `docker compose ps -a`. It reuses the simulator image; only the simulator service builds that image. Clients bootstrap through `broker-1:9092,broker-2:9092,broker-3:9092` and connect to `postgres:5432`; no host Kafka/PostgreSQL ports are published. The optional Spark UI is bound only to [localhost:4040](http://localhost:4040). Spark uses `local[4]`, a 2 GB driver and three shuffle partitions. Set these and the source batch bound in `.env` for smaller machines.
+Nine core long-running services share Compose's default network: `controller-1` through `controller-3`, `broker-1` through `broker-3`, simulator, Spark and PostgreSQL. The optional `jira-worker` is a tenth running service when enabled and exits successfully when disabled. The finite `kafka-init` initialization job also normally shows `Exited (0)`. It reuses the simulator image; only the simulator service builds that image. Clients bootstrap through `broker-1:9092,broker-2:9092,broker-3:9092` and connect to `postgres:5432`; no host Kafka/PostgreSQL ports are published. The optional Spark UI is bound only to [localhost:4040](http://localhost:4040). Spark uses `local[4]`, a 2 GB driver and three shuffle partitions. Set these and the source batch bound in `.env` for smaller machines.
 
 ## Versions and compatibility
 
@@ -153,6 +158,41 @@ Evidence stores event UUID, sensor/value/unit/operator/threshold or error code, 
 - `equipment_faults`: UUID primary key, equipment FK, fault_type, constrained detection_method/severity/status, detected_at, last_seen_at, resolved_at, JSONB evidence, source_partition, last_source_offset. Lifecycle checks and a partial unique index enforce consistency; equipment and status/time indexes support inspection. Full DDL: `database/init.sql`.
 
 The foreachBatch sink consumes every output and uses one transaction per micro-batch. It writes ordered lifecycle changes, guards replay by fault ID and partition/offset, and prevents resolved incidents being reopened by replay. The replay check precedes insertion, so old opening events cannot conflict with newer recurrences. Persistence errors roll back the batch and fail the query. The container then restarts and replays from its checkpoint. The unique-open constraint fails conflicting histories explicitly rather than silently merging incidents. This is checkpoint replay plus an idempotent sink, not an unconditional end-to-end exactly-once guarantee.
+
+## Optional Jira Cloud maintenance workflow
+
+Create a Jira Cloud Kanban space with a Task work type and a workflow such as To Do, In Progress, In Review and Done. Technicians use Jira's board to assign and complete maintenance. In the ignored `.env`, set `JIRA_ENABLED=true`, site URL, API base URL, Atlassian account email, API token, project key and Task issue type ID. A scoped personal token with Jira work read/write permissions uses `https://api.atlassian.com/ex/jira/<cloudId>` as `JIRA_API_BASE_URL`; the site URL is used for ticket links. See [Atlassian token setup](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/) and [Jira REST v3](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/). Keep the token in local configuration; it is passed only to `jira-worker`. The worker requires outbound HTTPS, no public inbound endpoint or Jira CLI.
+
+On first enabled Spark startup, PostgreSQL records a persistent activation timestamp. The detector queues only newly inserted OPEN incidents at or after that time. Existing incidents, replayed committed events, and archive backfills do not create tickets. A later recurrence attaches to the same outstanding maintenance job for the equipment/fault type, even if that job is still waiting for a Jira ticket. A different fault type or machine gets its own job. After Jira reports a Done status category, a future new sensor incident opens a new maintenance job. Until the next status poll, the previous local maintenance state still applies.
+
+The queue is the `jira_ticket_outbox` PostgreSQL table; the incident and queued work commit in the same transaction. `jira-worker` polls it approximately every two seconds. Each new Jira task contains a searchable `sproj-maintenance-<maintenance UUID>` label and opening evidence. The worker reads Jira statuses approximately every 15 seconds. It links all associated incidents to the ticket for reporting; sensor recovery never closes Jira work. The worker polls completed tickets as well, so a technician reopening a ticket reactivates it if there is no newer outstanding job. An older ticket reopened while a newer job exists is flagged for review.
+
+To inspect the integration:
+
+```bash
+docker compose logs -f jira-worker
+docker compose exec postgres psql -U telemetry -d telemetry_db -c 'SELECT * FROM gold.maintenance_tickets;'
+docker compose exec postgres psql -U telemetry -d telemetry_db -c 'SELECT maintenance_id,state,attempt_count,last_error FROM jira_ticket_outbox;'
+```
+
+Temporary preflight failures and explicit rate limits are retried with backoff. If a create response is lost, or the worker stops while a create might be in flight, the worker searches Jira by the stable label before taking further action. A missing search result is not proof that creation failed, because Jira indexes can lag. After six unsuccessful reconciliation searches the request requires review. With the worker running, search Jira for the maintenance label and use one of these commands for a reviewed request:
+
+```bash
+docker compose exec jira-worker python -m integrations.jira.main --reconcile <maintenance-uuid>
+# Only if an operator has verified that no corresponding Jira ticket exists:
+docker compose exec jira-worker python -m integrations.jira.main --retry-confirmed-absent <maintenance-uuid>
+```
+
+For production Azure deployment, a PostgreSQL outbox relay can publish to Azure Service Bus. This preserves the atomic incident/queue write and lets a consumer receive durable messages without database polling. Service Bus duplicate detection does not make the external Jira create request atomic, so retain the maintenance ID and reconciliation logic.
+
+Preserve the PostgreSQL volume with its maintenance mappings. Resetting the database discards these mappings but does not delete or close work in Jira; reconcile any outstanding Jira work before enabling a reset demo again.
+
+Jira integration tests (unit tests do not contact the real Jira site):
+
+```bash
+docker compose run --rm --no-deps jira-worker python -m pytest integrations/jira/tests -q
+docker compose exec -e RUN_DATABASE_TESTS=1 spark python -m pytest tests/integration/test_jira_outbox.py -q
+```
 
 ## Runtime fault controls and ground truth
 
@@ -262,6 +302,6 @@ Do not delete checkpoints to "fix" an ordinary restart. Changes to state schema,
 
 Kafka now demonstrates replicated storage and controller quorum recovery across processes. Local Spark and PostgreSQL remain single processes; all services still share one physical host. All three queries share an application process: failure/restart can interrupt them even though their source progress, sinks and checkpoints are independent. Silver retains late valid events and updates historical minute statistics; the live detector still ignores non-newer timestamps. The gold fleet view evaluates LIVE/STALE/NO_DATA at query time, but does not create offline incidents. No retrospective incident correction, producer outbox, file compaction, production auth/TLS or full observability platform is provided. Checkpointed state grows with registered machines, not total events; no idle state timeout is used because absence cannot resolve a fault. Validated telemetry and minute statistics are now stored in PostgreSQL; raw bytes remain in bronze Parquet. SQL reporting views are evaluated on demand. The single-driver writer and unpartitioned detail tables target the demo rate, not unlimited industrial history. See architecture guidance for retention and scale-out boundaries.
 
-The component boundaries allow future simulator→real devices/Container Apps, Kafka→Event Hubs Kafka endpoint, Spark→Databricks, PostgreSQL→Azure Database for PostgreSQL and Parquet/checkpoints→ADLS Gen2. Such migration still requires authentication, network, storage and deployment work. This deliverable provides telemetry storage, fault persistence and reporting datasets; Jira connectivity, Power BI report authoring, ML, work orders and technician dispatch remain outside scope; gold provides a defined reporting interface for future integration.
+The component boundaries allow future simulator→real devices/Container Apps, Kafka→Event Hubs Kafka endpoint, Spark→Databricks, PostgreSQL→Azure Database for PostgreSQL and Parquet/checkpoints→ADLS Gen2. Such migration still requires authentication, network, storage and deployment work. This deliverable provides telemetry storage, fault persistence, Jira maintenance ticket creation/status synchronization and reporting datasets. Power BI report authoring, ML and automated technician dispatch remain future work; gold provides a defined reporting interface.
 
 See `VERIFICATION.md` for the actual execution results from implementation.

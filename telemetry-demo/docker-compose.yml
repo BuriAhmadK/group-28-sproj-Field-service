@@ -200,6 +200,7 @@ services:
       SILVER_MAX_FILES_PER_TRIGGER: ${SILVER_MAX_FILES_PER_TRIGGER:-12}
       EQUIPMENT_STALE_AFTER_SECONDS: ${EQUIPMENT_STALE_AFTER_SECONDS:-120}
       MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-10000}
+      JIRA_ENABLED: ${JIRA_ENABLED:-false}
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,6 +225,31 @@ services:
       timeout: 5s
       retries: 12
       start_period: 45s
+  jira-worker:
+    image: group28-telemetry-jira:1.0.0
+    build:
+      context: .
+      dockerfile: integrations/jira/Dockerfile
+    restart: on-failure
+    init: true
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_DB: ${POSTGRES_DB:-telemetry_db}
+      POSTGRES_USER: ${POSTGRES_USER:-telemetry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_demo_password}
+      JIRA_ENABLED: ${JIRA_ENABLED:-false}
+      JIRA_SITE_URL: ${JIRA_SITE_URL:-}
+      JIRA_API_BASE_URL: ${JIRA_API_BASE_URL:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-}
+      JIRA_ISSUE_TYPE_ID: ${JIRA_ISSUE_TYPE_ID:-}
+      JIRA_CREATE_POLL_SECONDS: ${JIRA_CREATE_POLL_SECONDS:-2}
+      JIRA_STATUS_POLL_SECONDS: ${JIRA_STATUS_POLL_SECONDS:-15}
+    depends_on:
+      postgres:
+        condition: service_healthy
 volumes:
   controller_1_data: null
   controller_2_data: null

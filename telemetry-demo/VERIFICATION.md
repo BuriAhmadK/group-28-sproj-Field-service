@@ -198,3 +198,39 @@ Rechecked 37 unit tests (37 passed in 4.55 seconds), the historical sustained-st
 Confirmed the same Kafka topic UUID and three partitions, 30 equipment records and five historical incidents. Both Spark query checkpoint identities remained unchanged; logs showed resumed detection batch 8169 and continuing archival progress. The archive had 12,790 Parquet files before relocation, retained an unchanged sampled file checksum, and grew to 12,808 files after restart. Local runtime data is still ignored by Git.
 
 Added a sourced explanation of Kafka administrative requests, producer publication, topic ownership, persistence and alternative provisioning conventions to the demo README. Application logic and topic provisioning ownership were unchanged.
+
+## Jira maintenance integration — 23 December 2026
+
+Verified on the existing local Docker deployment with its database and Kafka
+volumes preserved. The worker authenticated to a real Jira Cloud Kanban space
+and used its Task workflow. The integration was enabled locally in the ignored
+environment file; no credentials are committed.
+
+| Check | Result |
+|---|---|
+| Existing telemetry unit suite in Spark image | 63 passed |
+| Jira worker unit suite in its own image | 8 passed |
+| Real PostgreSQL integration suite (including the new outbox test) | 7 passed |
+| Compose configuration, Spark and Jira worker image builds | Passed |
+| Live simulator → Kafka → Spark → PostgreSQL → Jira | Passed |
+| Live Jira workflow transitions → PostgreSQL gold views | Passed |
+
+The live test stopped the Jira worker, injected an excessive vibration fault on
+PUMP-009 and verified a committed PENDING outbox row. Restarting the worker
+created KAN-1 and synchronized To Do. Moving it to In Progress via Jira's REST API
+updated PostgreSQL. Clearing and then reinjecting the fault produced a second
+sensor incident associated with KAN-1, with still only one maintenance request.
+After recovery and a Done transition, another recurrence created KAN-2. Both
+tickets were completed as test technician actions. Final Jira label searches
+found exactly one corresponding issue for each maintenance UUID; the gold view
+reported KAN-1 Done with two linked incidents and KAN-2 Done with one linked
+incident, both with zero open sensor incidents and DELIVERED queue states.
+
+The unit suite simulated failed preflight requests, rate limits, uncertain create
+outcomes and reconciliation. The database test verifies activation cutoff,
+historical handling, replay, recurrence, new work after completion and rollback.
+The complete previous fresh-deployment test suite was not rerun on retained data.
+The live simulator briefly restarted due to low host disk space and successfully
+recovered; the targeted integration test and final reconciliation still passed.
+All demo services were stopped at the end of verification. Local Jira test
+tickets and database mappings were retained for inspection.
